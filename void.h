@@ -1,3 +1,59 @@
+/* void.h - MIT License - https://github.com/VandeeFeng/void.h
+
+   Use Phi to generate C statements for AGENT_BLOCK markers at build time.
+
+   # Quick Example
+
+   main.c:
+
+   ```c
+   #include <stdio.h>
+   #include "void.h"
+
+   #ifndef VOID_BLOCKS_INCLUDED
+   #include ".void/VOID/main.h"
+   #endif
+
+   static const Agent agent = {
+       .model = "openrouter/free",
+   };
+
+   int main(void)
+   {
+       const AgentBlock greeting = {
+           .agent = &agent,
+           .prompt = "Print a greeting using puts.",
+       };
+       AGENT_BLOCK(greeting);
+       return 0;
+   }
+   ```
+
+   build.c:
+
+   ```c
+   #define _POSIX_C_SOURCE 200809L
+   #define VOID_BUILD
+   #include "void.h"
+
+   int main(void)
+   {
+       const char *compiler[] = {"cc", "-std=c11", NULL};
+       return void_build("main.c", compiler);
+   }
+   ```
+
+   Configure Phi, then run:
+
+   ```sh
+   cc -std=c11 build.c -o build
+   ./build
+   ./.void/build/main
+   ```
+
+   See the repository README for configuration and multi-source builds.
+*/
+
 #ifndef VOID_H
 #define VOID_H
 
@@ -1081,3 +1137,27 @@ static inline int void_build(const char *source, const char *const compiler[])
 
 #endif
 #endif
+
+/*
+MIT License
+
+Copyright (c) 2026 VandeeFeng
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
