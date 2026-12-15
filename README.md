@@ -122,3 +122,7 @@ int main(void)
 Pass null-terminated arrays for the sources and compiler command, and a positive job limit. Each source uses its own staged header; `void_build` uses `-include` for a single source.
 
 For direct compilation after generation, include `.void/VOID/<source-basename>.h` (without `.c`) under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./main.c).
+
+## License
+
+This project is licensed under the [MIT License](./LICENSE). The bundled [nob.h](./nob.h) retains its original license notices.
