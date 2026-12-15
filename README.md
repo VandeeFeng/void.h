@@ -5,10 +5,10 @@ Declare an `Agent` and an `AgentBlock` with C initializers. `AGENT_BLOCK(block);
 `Agent.provider` and `Agent.model` select the Phi provider and model. When `.provider` is omitted, the build does not pass `--provider`; Phi selects the provider. `AgentBlock.prompt` supplies the task. Agent selection follows this order:
 
 1. If `.arg` supplies `--agent`, use that name.
-2. Otherwise, if `Agent.prompt` is set, write it to `.phi/agents/void-<agent-variable>/agent.md` before invoking Phi. The override must not be empty. Uppercase letters become lowercase and underscores become hyphens. Each generation replaces `agent.md`; other files in the directory are left alone.
+2. Otherwise, if `Agent.prompt` is set, write it to `.phi/agents/void-<agent-variable>/agent.md` before invoking Phi. The override must not be empty. Uppercase letters become lowercase and underscores become hyphens. If two jobs would use the same generated name, one gets a numeric prefix. Each generation replaces its `agent.md`; other files in the directory are left alone.
 3. Otherwise, use `Agent.agent` if set. If no Agent is selected or the named Agent is not found, generate without `--agent`. Other Phi errors fail the build.
 
-Each Phi invocation attaches the source file passed to `void_build`. The default tools are `bash`, `read`.
+Each Agent job attaches the source files containing its blocks, once per file. The default tools are `bash`, `read`.
 
 Use `Agent.arg` to override Phi options, for example `.arg = "--temperature 0.2 --max-tokens=2048 --tools read,edit"`. Use whitespace-separated options with `--option value` or `--option=value`; shell quoting and expansion are not supported. Unknown or malformed options are silently ignored. The last valid value wins, and `--agent` overrides both `.agent` and the temporary Agent selected by `.prompt`.
 
@@ -26,9 +26,9 @@ cc -o nob nob.c
 ./.void/build/main
 ```
 
-`./nob` asks Phi for C statements, packs them into `.void/VOID/main.h`, and compiles the original `main.c` with the staged header. The preprocessor expands `AGENT_BLOCK(print_fibonacci)` at the call site, so the generated statements can use `min_value` and `max_value`. No rewritten `.c` file is needed.
+`./nob` generates code for `main.c` and `geometric.c` and links them into one program. `main.c` owns `main()` and passes its bounds to `print_geometric_sequence()` in `geometric.c`.
 
-Only `.void/VOID/main.h` and `.void/build/main` are published after compilation and linking succeed. A Phi or compiler failure leaves previous outputs in place. A failed Phi invocation, empty output, or preprocessor directive in a generated block stops generation before the next block and before compilation. Review the generated code in `.void/VOID/main.h` before running the demo; it should print the Fibonacci terms from 1 through 200 inclusive, including the repeated `1`.
+The generated headers and `.void/build/main` are published after compilation and linking succeed. A Phi or compiler failure leaves previous outputs in place. Review `.void/VOID/main.h` and `.void/VOID/geometric.h` before running the demo. It prints Fibonacci, arithmetic, and geometric sequences within 1–100.
 
 Once the header exists, recompile with the generated code without invoking Phi:
 
@@ -39,14 +39,37 @@ Once the header exists, recompile with the generated code without invoking Phi:
 Alternatively, compile directly without Nob:
 
 ```sh
-cc -std=c11 main.c -o .void/build/main
+cc -std=c11 main.c geometric.c -o .void/build/main
 ```
 
 Run `./nob` again to regenerate the header after changing a prompt or its source context.
 
-Build logs show the Phi command (with the prompt replaced by `<prompt>`), staged fragment paths, the compiler command, and the final header and executable paths on success. Generated C is not echoed; it is saved to temporary `.inc` fragments that are removed when the build exits. Phi and compiler diagnostics remain visible. Named Agent diagnostics are buffered until Phi exits so the build can detect an unknown Agent and retry.
+Build logs show the Phi command (with the prompt replaced by `<prompt>`), the compiler command, and the published paths. Generated C is not echoed; it is saved to temporary `.inc` fragments that are removed when the build exits. Phi and compiler diagnostics remain visible. Named Agent diagnostics are buffered until Phi exits so the build can detect an unknown Agent and retry.
 
-The generator reads declarations from the same source file before the marker. Use one initializer field per line and string literals for `Agent` fields and `AgentBlock.prompt`. Set `AgentBlock.agent` to `&agent_name`. Put each marker on its own line. Use unique source basenames and block names. Generated blocks are statements, not preprocessor directives. A standard C macro cannot call Phi or inject an `#include` when it expands; generation happens before compilation.
+Declare each block and its local Agent before its marker. Use one initializer field per line and string literals for text fields. Set `AgentBlock.agent` to `&agent_name` and put each marker on its own line. Use unique source basenames and unique block names within each source. Generated blocks are statements, not preprocessor directives.
+
+## Multiple sources
+
+```sh
+./nob main.c geometric.c
+```
+
+The first source names the executable (`.void/build/main`). By default an Agent serves only its own `.c` file: use `static` for local definitions with names reused in other files. All blocks referencing that definition share one Phi job.
+
+For a cross-file Agent, define it once in any listed `.c` file, without `static`:
+
+```c
+#include "void.h"
+
+const Agent global_agent = {
+    .model = "openrouter/free",
+    .global = true,
+};
+```
+
+`void.h` declares `extern const Agent global_agent;`. Blocks in any listed source can set `.agent = &global_agent`. Omit `.global` or set it to `false` for a local Agent. The build scans only the listed `.c` files; it does not read Agent definitions from headers.
+
+Different Agent jobs can run in parallel (up to four with Nob). A global Agent gets a single job with all its blocks and their distinct source attachments. If a job fails or returns invalid output, the build stops without compiling. Once every job passes output checks, one compiler invocation compiles and links the program. Compilation or linking failure preserves the previous headers and executable.
 
 ## Build without Nob
 
@@ -60,8 +83,9 @@ Compile a separate build entry point from the project root:
 int main(void)
 {
     const char *compiler[] = {"cc", "-std=c11", "-Wall", "-Wextra", "-pedantic", NULL};
-    return void_build("main.c", compiler);
+    const char *sources[] = {"main.c", "geometric.c", NULL};
+    return void_build_many(sources, compiler, VOID_DEFAULT_JOBS);
 }
 ```
 
-Pass the compiler and its flags as a null-terminated array. `void_build` passes the original source, `-include` with the staged header, and the staged binary path. To support direct compilation after generation, include `.void/VOID/<source-name>.h` (with the `.c` extension removed) in your source under `#ifndef VOID_BLOCKS_INCLUDED`, as in `main.c`.
+Pass the compiler and its flags as a null-terminated array. For multiple sources, use `void_build_many(sources, compiler, jobs)` with a null-terminated source array and a positive Phi job limit. It compiles each source with only its own staged header. `void_build` still uses `-include` for the single-source case. To support direct compilation after generation, include `.void/VOID/<source-name>.h` (with the `.c` extension removed) in your source under `#ifndef VOID_BLOCKS_INCLUDED`, as in `main.c`.

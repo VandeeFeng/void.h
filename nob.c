@@ -13,16 +13,16 @@ int main(int argc, char **argv)
     nob_cc(&compiler);
     nob_cc_flags(&compiler);
     nob_cmd_append(&compiler, "-std=c11", "-pedantic");
+    const char *demo_sources[] = {"main.c", "geometric.c", NULL};
     int status;
     if (argc == 2 && strcmp(argv[1], "rebuild") == 0) {
-        nob_cmd_append(&compiler, "main.c", "-o", ".void/build/main");
+        for (size_t i = 0; demo_sources[i]; ++i) nob_cmd_append(&compiler, demo_sources[i]);
+        nob_cmd_append(&compiler, "-o", ".void/build/main");
         status = nob_cmd_run_opt(&compiler, (Nob_Cmd_Opt){0}) ? 0 : 1;
-    } else if (argc == 1) {
-        nob_cmd_append(&compiler, NULL);
-        status = void_build("main.c", compiler.items);
     } else {
-        fprintf(stderr, "Usage: %s [rebuild]\n", argv[0]);
-        status = 1;
+        nob_cmd_append(&compiler, NULL);
+        if (argc == 1) status = void_build_many(demo_sources, compiler.items, VOID_DEFAULT_JOBS);
+        else status = void_build_many((const char *const *)(argv + 1), compiler.items, VOID_DEFAULT_JOBS);
     }
     nob_cmd_free(compiler);
     return status;

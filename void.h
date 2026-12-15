@@ -1,13 +1,18 @@
 #ifndef VOID_H
 #define VOID_H
 
+#include <stdbool.h>
+
 typedef struct Agent {
     const char *model;
     const char *prompt;
     const char *agent;
     const char *provider;
     const char *arg;
+    bool global;
 } Agent;
+
+extern const Agent global_agent;
 
 typedef struct AgentBlock {
     const Agent *agent;
@@ -26,7 +31,7 @@ typedef struct AgentBlock {
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <stdbool.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +43,8 @@ typedef struct AgentBlock {
 #define VOID_GENERATED VOID_DIR "/VOID"
 #define VOID_OUTPUT VOID_DIR "/build"
 #define VOID_IDENTIFIER "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+
+enum { VOID_DEFAULT_JOBS = 4 };
 
 static void void_fail(const char *message)
 {
@@ -53,12 +60,13 @@ static void void_mkdir(const char *path)
     }
 }
 
-static char void_stage[] = VOID_OUTPUT "/.stage-XXXXXX";
-static char void_stage_fragments[256];
+static char void_stage[sizeof VOID_OUTPUT "/.stage-XXXXXX"];
+static pid_t void_stage_owner;
 
-static void void_remove_flat(const char *path)
+static void void_clean_stage(void)
 {
-    DIR *directory = opendir(path);
+    if (getpid() != void_stage_owner) return;
+    DIR *directory = opendir(void_stage);
     if (!directory) return;
     struct dirent *entry;
     while ((entry = readdir(directory))) {
@@ -67,18 +75,16 @@ static void void_remove_flat(const char *path)
         }
     }
     closedir(directory);
-    rmdir(path);
+    rmdir(void_stage);
 }
 
-static void void_clean_stage(void)
+static void *void_grow(void *items, size_t *capacity, size_t width)
 {
-    void_remove_flat(void_stage_fragments);
-    char path[sizeof void_stage + sizeof "/generated"];
-    snprintf(path, sizeof path, "%s/generated", void_stage);
-    rmdir(path);
-    snprintf(path, sizeof path, "%s/build", void_stage);
-    void_remove_flat(path);
-    void_remove_flat(void_stage);
+    if (*capacity > SIZE_MAX / width / 2) void_fail("too many build inputs");
+    *capacity = *capacity ? *capacity * 2 : 8;
+    void *next = realloc(items, *capacity * width);
+    if (!next) void_fail("out of memory");
+    return next;
 }
 
 static void void_publish(const char *source, const char *destination)
@@ -103,31 +109,41 @@ static void void_redirect(const char *path, int destination)
     }
 }
 
-static void void_print_arg(const char *arg)
+static void void_print_arg(FILE *log, const char *arg)
 {
     const char *safe = VOID_IDENTIFIER "-./:@=+,";
     if (*arg && !arg[strspn(arg, safe)]) {
-        fputs(arg, stderr);
+        fputs(arg, log);
         return;
     }
-    fputc('\'', stderr);
+    fputc('\'', log);
     for (; *arg; ++arg) {
-        if (*arg == '\'') fputs("'\\''", stderr);
-        else fputc(*arg, stderr);
+        if (*arg == '\'') fputs("'\\''", log);
+        else fputc(*arg, log);
     }
-    fputc('\'', stderr);
+    fputc('\'', log);
 }
 
 static int void_run(const char *const args[], const char *output, const char *errors)
 {
-    fputs("void: $", stderr);
+    char *line = NULL;
+    size_t length = 0;
+    FILE *log = open_memstream(&line, &length);
+    if (!log) void_fail("cannot allocate command log");
+    fputs("void: $", log);
     for (size_t i = 0; args[i]; ++i) {
-        fputc(' ', stderr);
-        if (output && !args[i + 1]) fputs("<prompt>", stderr);
-        else void_print_arg(args[i]);
+        fputc(' ', log);
+        if (output && !args[i + 1]) fputs("<prompt>", log);
+        else void_print_arg(log, args[i]);
     }
-    fputc('\n', stderr);
-    fflush(stderr);
+    fputc('\n', log);
+    if (ferror(log) || fclose(log) != 0) void_fail("cannot format command log");
+    // Emit the complete command in one write instead of interleaving arguments from workers.
+    ssize_t written;
+    do {
+        written = write(STDERR_FILENO, line, length);
+    } while (written < 0 && errno == EINTR);
+    free(line);
 
     pid_t child = fork();
     if (child < 0) void_fail("fork failed");
@@ -194,54 +210,6 @@ static char *void_string_field(char *line, const char *field)
     return copy;
 }
 
-static void void_read_decl(FILE *input, long limit, const char *type,
-    const char *name, const char *field, char **value, char **prompt,
-    char **phi_agent, char **provider, char **arg)
-{
-    rewind(input);
-    char *line = NULL;
-    size_t capacity = 0;
-    int found = 0;
-    while (ftell(input) < limit && getline(&line, &capacity, input) >= 0) {
-        char *decl = line + strspn(line, " \t");
-        if (!strncmp(decl, "static ", 7)) decl += 7 + strspn(decl + 7, " \t");
-        if (!strncmp(decl, "const ", 6)) decl += 6 + strspn(decl + 6, " \t");
-        char label[121], ident[121];
-        int body = 0;
-        if (sscanf(decl, "%120s %120[" VOID_IDENTIFIER "] = {%n", label, ident, &body) != 2 ||
-            !body || strcmp(type, label) || strcmp(name, ident)) continue;
-        if (found++) void_fail("duplicate Agent or AgentBlock declaration");
-        if (strspn(decl + body, " \t\r\n") != strlen(decl + body)) {
-            void_fail("expected fields on separate lines");
-        }
-        int closed = 0;
-        while (ftell(input) < limit && getline(&line, &capacity, input) >= 0) {
-            char *entry = line + strspn(line, " \t");
-            if (!strncmp(entry, "};", 2)) { closed = 1; break; }
-            if (!*value && !strcmp(field, ".agent")) {
-                int end = 0;
-                if (sscanf(entry, ".agent = &%120[" VOID_IDENTIFIER "]%n", ident, &end) == 1 &&
-                    end && strspn(entry + end, " \t\r\n,") == strlen(entry + end)) {
-                    *value = strdup(ident);
-                    if (!*value) void_fail("out of memory");
-                }
-            } else if (!*value) {
-                *value = void_string_field(entry, field);
-            }
-            if (!*prompt) *prompt = void_string_field(entry, ".prompt");
-            if (phi_agent && !*phi_agent) *phi_agent = void_string_field(entry, ".agent");
-            if (provider && !*provider) *provider = void_string_field(entry, ".provider");
-            if (arg && !*arg) *arg = void_string_field(entry, ".arg");
-        }
-        if (!closed) void_fail("unterminated Agent or AgentBlock declaration");
-    }
-    free(line);
-    if (!found || (!phi_agent && (!*value || !**value || !*prompt))) {
-        fprintf(stderr, "void: missing or unsupported %s declaration: %s\n", type, name);
-        exit(EXIT_FAILURE);
-    }
-}
-
 static bool void_run_phi(const char *args[], const char *output, const char *agent)
 {
     if (!agent || !*agent) {
@@ -249,8 +217,8 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
         return void_phi_ok(void_run(args + 2, output, NULL));
     }
 
-    char diagnostics[sizeof void_stage + sizeof "/phi.stderr"];
-    snprintf(diagnostics, sizeof diagnostics, "%s/phi.stderr", void_stage);
+    char diagnostics[256];
+    snprintf(diagnostics, sizeof diagnostics, "%s.stderr", output);
     int status = void_run(args, output, diagnostics);
     FILE *errors = fopen(diagnostics, "r");
     if (!errors) void_fail("cannot read Phi diagnostics");
@@ -283,14 +251,8 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
 static bool void_run_override(const char *args[], const char *output,
     const char *agent_name, const char *prompt)
 {
-    const char prefix[] = ".phi/agents/void-";
-    char directory[sizeof prefix + 120];
-    snprintf(directory, sizeof directory, "%s%s", prefix, agent_name);
-    char *name = directory + sizeof ".phi/agents/" - 1;
-    for (char *ch = name; *ch; ++ch) {
-        if (*ch >= 'A' && *ch <= 'Z') *ch += 'a' - 'A';
-        else if (*ch == '_') *ch = '-';
-    }
+    char directory[256];
+    snprintf(directory, sizeof directory, ".phi/agents/%s", agent_name);
 
     void_mkdir(".phi");
     void_mkdir(".phi/agents");
@@ -315,7 +277,7 @@ static bool void_run_override(const char *args[], const char *output,
         unlink(pending);
         return false;
     }
-    int written = fprintf(file, "---\nname: %s\ndescription: Generate C statements\n---\n%s\n", name, prompt);
+    int written = fprintf(file, "---\nname: %s\ndescription: Generate C statements\n---\n%s\n", agent_name, prompt);
     if (fclose(file) != 0 || written < 0) {
         fprintf(stderr, "void: cannot write Phi Agent: %s\n", definition);
         unlink(pending);
@@ -326,7 +288,7 @@ static bool void_run_override(const char *args[], const char *output,
         unlink(pending);
         return false;
     }
-    args[2] = name;
+    args[2] = agent_name;
     bool success = void_phi_ok(void_run(args, output, NULL));
     args[2] = NULL;
     return success;
@@ -373,17 +335,9 @@ static bool void_valid_arg(Void_Arg_Kind kind, const char *value)
     return true;
 }
 
-static void void_generate(const char *path, const char *id, const char *source,
-    const char *agent_name, const Agent *agent, const char *block_prompt)
+static void void_generate(const char *path, const char *agent_name, const char *override_name,
+    const Agent *agent, const char *const attachments[], size_t attachment_count, const char *prompt)
 {
-    const char *format = "Implement only AGENT_BLOCK(%s) in the attached C source. "
-        "Print only the C statements for that position, without preprocessor directives, "
-        "escaped newlines, Markdown or explanation.\n\nTask: %s";
-    size_t prompt_size = strlen(format) + strlen(id) + strlen(block_prompt) + 1;
-    char *prompt = malloc(prompt_size);
-    if (!prompt) void_fail("out of memory");
-    snprintf(prompt, prompt_size, format, id, block_prompt);
-
     enum { AGENT, PROVIDER, MODEL, SWITCH, NO_SWITCH, TOOLS, NO_TOOLS };
     struct {
         const char *name;
@@ -443,9 +397,11 @@ static void void_generate(const char *path, const char *id, const char *source,
         void_fail("Agent.provider must not be empty");
     }
 
-    const char *args[3 + 2 * (sizeof options / sizeof *options) + 5] = {
-        "phi", "--agent", options[AGENT].value
-    };
+    const char **args = calloc(3 + 2 * option_count + 4 + attachment_count, sizeof *args);
+    if (!args) void_fail("out of memory");
+    args[0] = "phi";
+    args[1] = "--agent";
+    args[2] = options[AGENT].value;
     size_t count = 3;
     for (size_t i = 1; i < option_count; ++i) {
         if (!options[i].enabled) continue;
@@ -454,7 +410,7 @@ static void void_generate(const char *path, const char *id, const char *source,
     }
     args[count++] = "--print";
     args[count++] = "--";
-    args[count++] = source;
+    for (size_t i = 0; i < attachment_count; ++i) args[count++] = attachments[i];
     args[count++] = prompt;
     args[count] = NULL;
     bool success;
@@ -462,46 +418,46 @@ static void void_generate(const char *path, const char *id, const char *source,
         if (!agent->prompt[strspn(agent->prompt, " \t\r\n")]) {
             void_fail("Agent.prompt override must not be empty");
         }
-        success = void_run_override(args, path, agent_name, agent->prompt);
+        success = void_run_override(args, path, override_name, agent->prompt);
     } else {
         success = void_run_phi(args, path, options[AGENT].value);
     }
     free(extra);
-    free(prompt);
+    free(args);
     if (!success) {
-        fprintf(stderr, "void: Phi failed for AGENT_BLOCK(%s)\n", id);
-        exit(EXIT_FAILURE);
-    }
-
-    FILE *fragment = fopen(path, "r");
-    if (!fragment) void_fail("cannot read generated fragment");
-    int byte;
-    do {
-        byte = fgetc(fragment);
-    } while (byte != EOF && isspace(byte));
-    bool read_failed = ferror(fragment);
-    fclose(fragment);
-    if (read_failed) void_fail("cannot read generated fragment");
-    if (byte == EOF) {
-        fprintf(stderr, "void: Phi produced no code for AGENT_BLOCK(%s)\n", id);
+        fprintf(stderr, "void: Phi failed for Agent %s\n", agent_name);
         exit(EXIT_FAILURE);
     }
 }
 
-static void void_write_block(FILE *header, const char *id, const char *path)
+static void void_write_block(FILE *header, const char *id, FILE *fragment, const char *terminator)
 {
-    FILE *fragment = fopen(path, "r");
-    if (!fragment) void_fail("cannot read generated fragment");
-
     fprintf(header, "#define VOID_BLOCK_%s", id);
     char *line = NULL;
     size_t capacity = 0;
     bool in_comment = false;
+    bool nonempty = false;
     size_t line_number = 0;
     ssize_t length;
+    bool closed = false;
+    size_t terminator_length = terminator ? strlen(terminator) : 0;
     while ((length = getline(&line, &capacity, fragment)) >= 0) {
         ++line_number;
+        if (memchr(line, '\0', (size_t)length)) void_fail("NUL in generated code");
+        if (terminator) {
+            size_t body_length = (size_t)length;
+            if (body_length && line[body_length - 1] == '\n') --body_length;
+            if (body_length && line[body_length - 1] == '\r') --body_length;
+            if (body_length == terminator_length && !memcmp(line, terminator, body_length)) {
+                closed = true;
+                break;
+            }
+            if (!strncmp(line, "@@VOID_BLOCK", sizeof "@@VOID_BLOCK" - 1)) {
+                void_fail("missing @@VOID_END@@ in Phi batch response");
+            }
+        }
         while (length > 0 && isspace((unsigned char)line[length - 1])) --length;
+        if (length > 0) nonempty = true;
         if ((length > 0 && line[length - 1] == '\\') ||
             (length >= 3 && memcmp(line + length - 3, "?" "?/", 3) == 0)) {
             fprintf(stderr, "void: AGENT_BLOCK(%s): escaped newline on generated line %zu\n",
@@ -539,128 +495,537 @@ static void void_write_block(FILE *header, const char *id, const char *path)
             fwrite(line, 1, (size_t)(end - line), header);
         }
     }
+    if (ferror(fragment)) void_fail("cannot read generated fragment");
+    if (terminator && !closed) void_fail("missing @@VOID_END@@ in Phi batch response");
+    if (!terminator && !feof(fragment)) void_fail("cannot read generated fragment");
+    if (!nonempty) {
+        fprintf(stderr, "void: Phi produced no code for AGENT_BLOCK(%s)\n", id);
+        exit(EXIT_FAILURE);
+    }
     if (in_comment) {
         fprintf(stderr, "void: AGENT_BLOCK(%s): unterminated comment in generated code\n", id);
         exit(EXIT_FAILURE);
     }
     fputc('\n', header);
     free(line);
-    if (ferror(fragment) || !feof(fragment)) void_fail("cannot read generated fragment");
-    fclose(fragment);
 }
 
-/* The caller supplies a NULL-terminated compiler command without input or output paths. */
-static int void_build(const char *source, const char *const compiler[])
+typedef struct Void_Source {
+    const char *path;
+    char *attachment;
+    char published[256];
+    char header[128];
+    char wrapper[128];
+    size_t first_block, block_count;
+} Void_Source;
+
+typedef struct Void_Decl {
+    char name[121];
+    Agent config;
+    size_t source;
+    size_t first_block, last_block, block_count;
+    char override[192];
+} Void_Decl;
+
+typedef struct Void_Block {
+    char name[121];
+    char agent[121];
+    char *prompt;
+    size_t source, local, next;
+} Void_Block;
+
+typedef struct Void_Build {
+    Void_Source *sources;
+    size_t source_count;
+    Void_Decl *agents;
+    size_t agent_count, agent_capacity;
+    Void_Block *blocks;
+    size_t block_count, block_capacity;
+} Void_Build;
+
+static bool void_fields(FILE *file, char **line, size_t *capacity,
+    Agent *config, Void_Block *block)
+{
+    bool scope_read = false;
+    while (getline(line, capacity, file) >= 0) {
+        char *entry = *line + strspn(*line, " \t");
+        if (!strncmp(entry, "};", 2)) return true;
+        if (block) {
+            if (!*block->agent) {
+                char name[121];
+                int end = 0;
+                if (sscanf(entry, ".agent = &%120[" VOID_IDENTIFIER "]%n", name, &end) == 1 &&
+                    end && !entry[end + strspn(entry + end, " \t\r\n,")]) {
+                    strcpy(block->agent, name);
+                }
+            }
+            if (!block->prompt) block->prompt = void_string_field(entry, ".prompt");
+            continue;
+        }
+        if (!strncmp(entry, ".global", 7)) {
+            const char *value = entry + 7 + strspn(entry + 7, " \t");
+            if (*value == '=') {
+                ++value;
+                value += strspn(value, " \t");
+                size_t length = strcspn(value, " \t\r\n,");
+                if (scope_read || value[length + strspn(value + length, " \t\r\n,")]) {
+                    void_fail("expected one boolean literal for Agent.global");
+                }
+                if (length == 4 && !memcmp(value, "true", 4)) config->global = true;
+                else if (length != 5 || memcmp(value, "false", 5)) {
+                    void_fail("Agent.global must be true or false");
+                }
+                scope_read = true;
+            }
+        }
+        if (!config->model) config->model = void_string_field(entry, ".model");
+        if (!config->prompt) config->prompt = void_string_field(entry, ".prompt");
+        if (!config->agent) config->agent = void_string_field(entry, ".agent");
+        if (!config->provider) config->provider = void_string_field(entry, ".provider");
+        if (!config->arg) config->arg = void_string_field(entry, ".arg");
+    }
+    return false;
+}
+
+static void void_scan(Void_Build *build, size_t source_index)
+{
+    Void_Source *source = &build->sources[source_index];
+    FILE *file = fopen(source->path, "r");
+    if (!file) {
+        perror(source->path);
+        exit(EXIT_FAILURE);
+    }
+    source->first_block = build->block_count;
+    size_t first_agent = build->agent_count;
+    Void_Block *decls = NULL;
+    size_t decl_count = 0, decl_capacity = 0;
+    char *line = NULL;
+    size_t capacity = 0;
+    while (getline(&line, &capacity, file) >= 0) {
+        char name[121];
+        int end = 0;
+        if (sscanf(line, " AGENT_BLOCK( %120[" VOID_IDENTIFIER "] ); %n", name, &end) == 1 &&
+            end && !line[end]) {
+            Void_Block *decl = NULL;
+            bool duplicate = false;
+            for (size_t i = 0; i < decl_count; ++i) {
+                if (strcmp(decls[i].name, name)) continue;
+                if (decls[i].source != SIZE_MAX) {
+                    fprintf(stderr, "void: duplicate AGENT_BLOCK(%s) in %s\n", name, source->path);
+                    exit(EXIT_FAILURE);
+                }
+                if (!decl) decl = &decls[i];
+                else duplicate = true;
+            }
+            if (duplicate) void_fail("duplicate Agent or AgentBlock declaration");
+            if (!decl || !*decl->agent || !decl->prompt) {
+                fprintf(stderr, "void: missing or unsupported AgentBlock declaration: %s (%s)\n",
+                    name, source->path);
+                exit(EXIT_FAILURE);
+            }
+            decl->source = source_index;
+            decl->next = SIZE_MAX;
+            for (size_t i = first_agent; i < build->agent_count; ++i) {
+                if (strcmp(build->agents[i].name, decl->agent)) continue;
+                if (decl->local != SIZE_MAX) void_fail("duplicate Agent or AgentBlock declaration");
+                decl->local = i;
+            }
+            if (build->block_count == build->block_capacity) {
+                build->blocks = void_grow(build->blocks, &build->block_capacity, sizeof *build->blocks);
+            }
+            build->blocks[build->block_count++] = *decl;
+            continue;
+        }
+
+        char *decl = line + strspn(line, " \t");
+        bool is_static = !strncmp(decl, "static ", 7);
+        if (is_static) decl += 7 + strspn(decl + 7, " \t");
+        if (!strncmp(decl, "const ", 6)) decl += 6 + strspn(decl + 6, " \t");
+        while (isspace((unsigned char)*decl)) ++decl;
+        bool is_agent = !strncmp(decl, "Agent", 5) && isspace((unsigned char)decl[5]);
+        if (is_agent) decl += 5;
+        else if (!strncmp(decl, "AgentBlock", 10) && isspace((unsigned char)decl[10])) decl += 10;
+        else continue;
+        end = 0;
+        if (sscanf(decl, " %120[" VOID_IDENTIFIER "] = {%n", name, &end) != 1 || !end) continue;
+        if (decl[end + strspn(decl + end, " \t\r\n")]) void_fail("expected fields on separate lines");
+        if (is_agent) {
+            Void_Decl agent = {.source = source_index};
+            strcpy(agent.name, name);
+            if (!void_fields(file, &line, &capacity, &agent.config, NULL)) {
+                void_fail("unterminated Agent or AgentBlock declaration");
+            }
+            if (is_static && agent.config.global) void_fail("a global Agent definition cannot be static");
+            if (build->agent_count == build->agent_capacity) {
+                build->agents = void_grow(build->agents, &build->agent_capacity, sizeof *build->agents);
+            }
+            build->agents[build->agent_count++] = agent;
+        } else {
+            Void_Block block = {.source = SIZE_MAX, .local = SIZE_MAX};
+            strcpy(block.name, name);
+            if (!void_fields(file, &line, &capacity, NULL, &block)) {
+                void_fail("unterminated Agent or AgentBlock declaration");
+            }
+            if (decl_count == decl_capacity) decls = void_grow(decls, &decl_capacity, sizeof *decls);
+            decls[decl_count++] = block;
+        }
+    }
+    if (ferror(file) || !feof(file)) void_fail("cannot read source");
+    for (size_t i = 0; i < decl_count; ++i) {
+        if (decls[i].source == SIZE_MAX) free(decls[i].prompt);
+    }
+    source->block_count = build->block_count - source->first_block;
+    free(decls);
+    free(line);
+    fclose(file);
+}
+
+static void void_group(Void_Build *build)
+{
+    for (size_t i = 0; i < build->agent_count; ++i) {
+        if (!build->agents[i].config.global) continue;
+        for (size_t j = 0; j < i; ++j) {
+            if (build->agents[j].config.global && !strcmp(build->agents[j].name, build->agents[i].name)) {
+                fprintf(stderr, "void: duplicate global Agent definition: %s\n", build->agents[i].name);
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
+    for (size_t i = 0; i < build->block_count; ++i) {
+        Void_Block *block = &build->blocks[i];
+        size_t index = block->local;
+        if (index == SIZE_MAX) {
+            for (size_t j = 0; j < build->agent_count; ++j) {
+                if (build->agents[j].config.global && !strcmp(build->agents[j].name, block->agent)) {
+                    index = j;
+                    break;
+                }
+            }
+        }
+        if (index == SIZE_MAX) {
+            fprintf(stderr, "void: missing or unsupported Agent declaration: %s (%s)\n",
+                block->agent, build->sources[block->source].path);
+            exit(EXIT_FAILURE);
+        }
+        Void_Decl *agent = &build->agents[index];
+        if (agent->block_count++) build->blocks[agent->last_block].next = i;
+        else agent->first_block = i;
+        agent->last_block = i;
+    }
+    for (size_t i = 0; i < build->agent_count; ++i) {
+        Void_Decl *agent = &build->agents[i];
+        if (!agent->block_count) continue;
+        snprintf(agent->override, sizeof agent->override, "void-%s", agent->name);
+        for (char *ch = agent->override; *ch; ++ch) {
+            if (*ch >= 'A' && *ch <= 'Z') *ch += 'a' - 'A';
+            else if (*ch == '_') *ch = '-';
+        }
+        for (size_t j = 0; j < i; ++j) {
+            if (strcmp(agent->override, build->agents[j].override)) continue;
+            char base[sizeof agent->name];
+            strcpy(base, agent->override + sizeof "void-" - 1);
+            snprintf(agent->override, sizeof agent->override, "void-%zu-%s", i, base);
+            break;
+        }
+    }
+}
+
+static void void_block_path(char path[128], size_t index)
+{
+    snprintf(path, 128, "%s/block-%zu.inc", void_stage, index);
+}
+
+static void void_pack_block(const Void_Block *block, size_t index, FILE *code, const char *terminator)
+{
+    char path[128];
+    void_block_path(path, index);
+    FILE *packed = fopen(path, "w");
+    if (!packed) void_fail("cannot stage generated block");
+    void_write_block(packed, block->name, code, terminator);
+    if (ferror(packed) || fclose(packed) != 0) void_fail("cannot stage generated block");
+}
+
+static void void_unpack_batch(const Void_Build *build, const Void_Decl *agent, FILE *output)
+{
+    if (agent->block_count == 1) {
+        void_pack_block(&build->blocks[agent->first_block], agent->first_block, output, NULL);
+        return;
+    }
+    char *line = NULL;
+    size_t capacity = 0;
+    size_t index = agent->first_block;
+    for (size_t number = 1; index != SIZE_MAX; ++number) {
+        char marker[64];
+        snprintf(marker, sizeof marker, "@@VOID_BLOCK %zu@@", number);
+        ssize_t length;
+        do {
+            length = getline(&line, &capacity, output);
+            if (length < 0) void_fail("missing block in Phi batch response");
+        } while (strspn(line, " \t\r\n") == (size_t)length);
+        size_t marker_length = strlen(marker);
+        if ((size_t)length < marker_length || strncmp(line, marker, marker_length) ||
+            marker_length + strspn(line + marker_length, "\r\n") != (size_t)length) {
+            void_fail("expected ordered @@VOID_BLOCK marker in Phi batch response");
+        }
+        void_pack_block(&build->blocks[index], index, output, "@@VOID_END@@");
+        index = build->blocks[index].next;
+    }
+    ssize_t length;
+    while ((length = getline(&line, &capacity, output)) >= 0) {
+        if (strspn(line, " \t\r\n") != (size_t)length) void_fail("extra output after Phi batch response");
+    }
+    if (ferror(output) || !feof(output)) void_fail("cannot read Phi batch response");
+    free(line);
+}
+
+static void void_generate_job(const Void_Build *build, size_t job)
+{
+    const Void_Decl *agent = &build->agents[job];
+    char *prompt = NULL;
+    size_t prompt_size = 0;
+    FILE *message = open_memstream(&prompt, &prompt_size);
+    const char **attachments = calloc(build->source_count, sizeof *attachments);
+    if (!message || !attachments) void_fail("cannot allocate Phi request");
+    size_t attachment_count = 0, previous = SIZE_MAX, number = 0;
+    if (agent->block_count > 1) {
+        fputs("Implement all listed AGENT_BLOCKs in order. For each, print a line @@VOID_BLOCK N@@ "
+            "(N is the listed number), then its C statements, then a line @@VOID_END@@. "
+            "Do not print any other text. Do not edit files or use preprocessor directives "
+            "(including #include and #define), escaped newlines or Markdown.\n", message);
+    }
+    for (size_t i = agent->first_block; i != SIZE_MAX; i = build->blocks[i].next) {
+        const Void_Block *block = &build->blocks[i];
+        const Void_Source *source = &build->sources[block->source];
+        if (block->source != previous) attachments[attachment_count++] = source->attachment;
+        previous = block->source;
+        if (agent->block_count == 1) {
+            fprintf(message, "Implement only AGENT_BLOCK(%s) in the attached C source. "
+                "Print only the C statements for that position, not a complete file or function. "
+                "Do not emit #include, #define, other preprocessor directives, escaped newlines, "
+                "Markdown or explanation.\n\nTask: %s", block->name, block->prompt);
+        } else {
+            fprintf(message, "\n%zu. %s: AGENT_BLOCK(%s)\nTask: %s\n",
+                ++number, source->path, block->name, block->prompt);
+        }
+    }
+    if (ferror(message) || fclose(message) != 0) void_fail("cannot build Phi prompt");
+    char path[128];
+    snprintf(path, sizeof path, "%s/job-%zu.out", void_stage, job);
+    void_generate(path, agent->name, agent->override, &agent->config, attachments, attachment_count, prompt);
+    free(prompt);
+    free(attachments);
+    FILE *output = fopen(path, "r");
+    if (!output) void_fail("cannot read Phi output");
+    void_unpack_batch(build, agent, output);
+    fclose(output);
+}
+
+static bool void_run_jobs(const Void_Build *build, size_t limit)
+{
+    pid_t *workers = calloc(build->agent_count, sizeof *workers);
+    if (build->agent_count && !workers) void_fail("out of memory");
+    size_t active = 0, next = 0;
+    bool success = true;
+    while (active || next < build->agent_count) {
+        // Drain finished workers before dispatching any more jobs.
+        int status;
+        pid_t child = 0;
+        if (active) {
+            int flags = active == limit || next == build->agent_count ? 0 : WNOHANG;
+            do {
+                child = waitpid(-1, &status, flags);
+            } while (child < 0 && errno == EINTR);
+        }
+        if (child > 0) {
+            size_t job = 0;
+            while (job < build->agent_count && workers[job] != child) ++job;
+            if (job == build->agent_count) continue;
+            workers[job] = 0;
+            --active;
+            if (WIFEXITED(status) && !WEXITSTATUS(status)) continue;
+            kill(-child, SIGKILL);
+            fprintf(stderr, "void: generation failed for Agent %s (%s)\n", build->agents[job].name,
+                build->sources[build->agents[job].source].path);
+            success = false;
+            break;
+        }
+        if (child < 0 && active) {
+            perror("waitpid");
+            success = false;
+            break;
+        }
+        if (next == build->agent_count) break;
+        size_t job = next++;
+        if (!build->agents[job].block_count) continue;
+        // Cancel the worker and Phi together, including any tools Phi starts.
+        child = fork();
+        if (child == 0) {
+            if (setpgid(0, 0) < 0) _exit(EXIT_FAILURE);
+            void_generate_job(build, job);
+            _exit(EXIT_SUCCESS);
+        }
+        if (child < 0) {
+            perror("fork");
+            success = false;
+            break;
+        }
+        setpgid(child, child);
+        workers[job] = child;
+        ++active;
+    }
+    if (!success) {
+        for (size_t i = 0; i < build->agent_count; ++i) {
+            if (workers[i]) {
+                kill(-workers[i], SIGKILL);
+                kill(workers[i], SIGKILL);
+            }
+        }
+        for (size_t i = 0; i < build->agent_count; ++i) {
+            if (!workers[i]) continue;
+            while (waitpid(workers[i], NULL, 0) < 0 && errno == EINTR) {}
+        }
+    }
+    free(workers);
+    return success;
+}
+
+static void void_stage_headers(Void_Build *build)
+{
+    for (size_t i = 0; i < build->source_count; ++i) {
+        Void_Source *source = &build->sources[i];
+        FILE *header = fopen(source->header, "w");
+        if (!header) void_fail("cannot write generated header");
+        fputs("#ifndef VOID_BLOCKS_INCLUDED\n#define VOID_BLOCKS_INCLUDED\n", header);
+        for (size_t j = source->first_block; j < source->first_block + source->block_count; ++j) {
+            char path[128], buffer[4096];
+            void_block_path(path, j);
+            FILE *block = fopen(path, "r");
+            if (!block) void_fail("cannot read staged block");
+            size_t length;
+            while ((length = fread(buffer, 1, sizeof buffer, block)) > 0) {
+                if (fwrite(buffer, 1, length, header) != length) void_fail("cannot write generated header");
+            }
+            if (ferror(block)) void_fail("cannot read staged block");
+            fclose(block);
+        }
+        fputs("#endif\n", header);
+        if (ferror(header) || fclose(header) != 0) void_fail("cannot write generated header");
+        if (build->source_count == 1) continue;
+
+        // Each wrapper is its own translation unit with only that source's generated macros.
+        FILE *wrapper = fopen(source->wrapper, "w");
+        if (!wrapper) void_fail("cannot write staged compiler input");
+        const char *header_name = strrchr(source->header, '/') + 1;
+        fprintf(wrapper, "#include \"%s\"\n#include \"%s%s\"\n", header_name,
+            source->path[0] == '/' ? "" : "../../../", source->path);
+        if (ferror(wrapper) || fclose(wrapper) != 0) void_fail("cannot write staged compiler input");
+    }
+}
+
+/* Both commands are NULL-terminated. The first source names the executable. */
+static int void_build_many(const char *const sources[], const char *const compiler[], size_t jobs)
 {
     if (!compiler || !compiler[0] || !*compiler[0]) void_fail("expected a compiler command");
+    if (!sources || !sources[0]) void_fail("expected at least one C source");
+    if (!jobs) void_fail("expected at least one Phi worker");
 
-    const char *slash = strrchr(source, '/');
-    const char *name = slash ? slash + 1 : source;
-    size_t name_length = strlen(name);
-    if (name_length <= 2 || name_length > 120 || strcmp(name + name_length - 2, ".c") ||
-        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != name_length) {
-        void_fail("expected a .c filename using letters, digits, _, . or -");
-    }
+    Void_Build build = {0};
+    while (sources[build.source_count]) ++build.source_count;
+    build.sources = calloc(build.source_count, sizeof *build.sources);
+    if (!build.sources) void_fail("out of memory");
 
-    FILE *input = fopen(source, "r");
-    if (!input) {
-        perror(source);
-        return EXIT_FAILURE;
-    }
-
-    char published_header[256], binary[256];
-    snprintf(published_header, sizeof published_header, VOID_GENERATED "/%.*s.h", (int)name_length - 2, name);
-    snprintf(binary, sizeof binary, VOID_OUTPUT "/%.*s", (int)name_length - 2, name);
     void_mkdir(VOID_DIR);
     void_mkdir(VOID_GENERATED);
     void_mkdir(VOID_OUTPUT);
+    strcpy(void_stage, VOID_OUTPUT "/.stage-XXXXXX");
     if (!mkdtemp(void_stage)) void_fail("cannot create staging directory");
-    if (atexit(void_clean_stage) != 0) void_fail("cannot register staging cleanup");
+    if (!void_stage_owner && atexit(void_clean_stage) != 0) void_fail("cannot register staging cleanup");
+    void_stage_owner = getpid();
 
-    char stage_generated[sizeof void_stage + sizeof "/generated"];
-    char stage_build[sizeof void_stage + sizeof "/build"];
-    snprintf(stage_generated, sizeof stage_generated, "%s/generated", void_stage);
-    snprintf(stage_build, sizeof stage_build, "%s/build", void_stage);
-    snprintf(void_stage_fragments, sizeof void_stage_fragments, "%s/%s", stage_generated, name);
-    void_mkdir(stage_generated);
-    void_mkdir(void_stage_fragments);
-    void_mkdir(stage_build);
-    char stage_header[sizeof void_stage_fragments + sizeof "/blocks.h"], stage_binary[256];
-    snprintf(stage_header, sizeof stage_header, "%s/blocks.h", void_stage_fragments);
-    snprintf(stage_binary, sizeof stage_binary, "%s/%.*s", stage_build, (int)name_length - 2, name);
-
-    char *attachment = malloc(strlen(source) + 4);
-    if (!attachment) void_fail("out of memory");
-    sprintf(attachment, "%s%s", source[0] == '/' ? "@" : "@./", source);
-
-    FILE *decls = fopen(source, "r");
-    if (!decls) void_fail("cannot read declarations");
-    FILE *header = fopen(stage_header, "w");
-    if (!header) void_fail("cannot write generated header");
-    fputs("#ifndef VOID_BLOCKS_INCLUDED\n#define VOID_BLOCKS_INCLUDED\n", header);
-
-    char *line = NULL;
-    size_t capacity = 0;
-    while (getline(&line, &capacity, input) >= 0) {
-        char id[121];
-        int end = 0;
-        if (sscanf(line, " AGENT_BLOCK( %120[" VOID_IDENTIFIER "] ); %n", id, &end) == 1 &&
-            end && !line[end]) {
-            char fragment[512];
-            snprintf(fragment, sizeof fragment, "%s/%s.inc", void_stage_fragments, id);
-            if (access(fragment, F_OK) == 0) {
-                fprintf(stderr, "void: duplicate AGENT_BLOCK(%s)\n", id);
-                exit(EXIT_FAILURE);
+    char binary[256];
+    for (size_t i = 0; i < build.source_count; ++i) {
+        Void_Source *source = &build.sources[i];
+        source->path = sources[i];
+        const char *slash = strrchr(source->path, '/');
+        const char *name = slash ? slash + 1 : source->path;
+        size_t length = strlen(name);
+        if (length <= 2 || length > 120 || strcmp(name + length - 2, ".c") ||
+            strspn(name, VOID_IDENTIFIER ".-") != length) {
+            void_fail("expected a .c filename using letters, digits, _, . or -");
+        }
+        if (build.source_count > 1 && (strpbrk(source->path, "\"\\\r\n") || strstr(source->path, "??"))) {
+            void_fail("multi-source paths cannot contain quotes, backslashes, newlines or trigraphs");
+        }
+        snprintf(source->published, sizeof source->published, VOID_GENERATED "/%.*s.h", (int)length - 2, name);
+        for (size_t j = 0; j < i; ++j) {
+            if (!strcmp(source->published, build.sources[j].published)) {
+                void_fail("source basenames must be unique within a build");
             }
-
-            long limit = ftell(input) - (long)strlen(line);
-            char *agent = NULL, *block_prompt = NULL, *model = NULL, *agent_prompt = NULL;
-            char *phi_agent = NULL, *provider = NULL, *arg = NULL;
-            void_read_decl(decls, limit, "AgentBlock", id, ".agent", &agent, &block_prompt, NULL, NULL, NULL);
-            void_read_decl(decls, limit, "Agent", agent, ".model", &model, &agent_prompt,
-                &phi_agent, &provider, &arg);
-            const Agent config = {
-                .model = model, .prompt = agent_prompt, .agent = phi_agent, .provider = provider, .arg = arg
-            };
-            void_generate(fragment, id, attachment, agent, &config, block_prompt);
-            free(arg);
-            free(provider);
-            free(phi_agent);
-            free(agent);
-            free(block_prompt);
-            free(model);
-            free(agent_prompt);
-            void_write_block(header, id, fragment);
-            fprintf(stderr, "void: staged fragment %s\n", fragment);
+        }
+        if (i == 0) snprintf(binary, sizeof binary, VOID_OUTPUT "/%.*s", (int)length - 2, name);
+        snprintf(source->header, sizeof source->header, "%s/source-%zu.h", void_stage, i);
+        snprintf(source->wrapper, sizeof source->wrapper, "%s/source-%zu.c", void_stage, i);
+        source->attachment = malloc(strlen(source->path) + 4);
+        if (!source->attachment) void_fail("out of memory");
+        sprintf(source->attachment, "%s%s", source->path[0] == '/' ? "@" : "@./", source->path);
+        void_scan(&build, i);
+    }
+    void_group(&build);
+    int result = EXIT_FAILURE;
+    if (void_run_jobs(&build, jobs)) {
+        void_stage_headers(&build);
+        char executable[128];
+        snprintf(executable, sizeof executable, "%s/program", void_stage);
+        size_t count = 0;
+        while (compiler[count]) ++count;
+        const char **args = calloc(count + build.source_count + 5, sizeof *args);
+        if (!args) void_fail("out of memory");
+        memcpy(args, compiler, count * sizeof *args);
+        if (build.source_count == 1) {
+            args[count++] = "-include";
+            args[count++] = build.sources[0].header;
+            args[count++] = build.sources[0].attachment + 1;
+        } else {
+            for (size_t i = 0; i < build.source_count; ++i) args[count++] = build.sources[i].wrapper;
+        }
+        args[count++] = "-o";
+        args[count] = executable;
+        fprintf(stderr, "void: compiling and linking %zu source file(s)\n", build.source_count);
+        int status = void_run(args, NULL, NULL);
+        free(args);
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            for (size_t i = 0; i < build.source_count; ++i) {
+                void_publish(build.sources[i].header, build.sources[i].published);
+                fprintf(stderr, "void: published %s\n", build.sources[i].published);
+            }
+            void_publish(executable, binary);
+            fprintf(stderr, "void: published %s\n", binary);
+            result = EXIT_SUCCESS;
+        } else {
+            fputs("void: compilation or linking failed\n", stderr);
         }
     }
-    if (ferror(input) || !feof(input)) void_fail("cannot read source");
-    fclose(input);
-    fclose(decls);
-    free(line);
-    free(attachment);
-    fputs("#endif\n", header);
-    if (ferror(header) || fclose(header) != 0) void_fail("cannot write generated header");
-
-    const char *paths[] = {"-include", stage_header, source, "-o", stage_binary, NULL};
-    size_t compiler_count = 0;
-    while (compiler[compiler_count]) ++compiler_count;
-    const char **args = malloc(compiler_count * sizeof *args + sizeof paths);
-    if (!args) void_fail("out of memory");
-    memcpy(args, compiler, compiler_count * sizeof *args);
-    memcpy(args + compiler_count, paths, sizeof paths);
-    fprintf(stderr, "void: compiling and linking %s\n", source);
-    int status = void_run(args, NULL, NULL);
-    free(args);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fputs("void: compilation or linking failed\n", stderr);
-        return EXIT_FAILURE;
+    void_clean_stage();
+    for (size_t i = 0; i < build.source_count; ++i) free(build.sources[i].attachment);
+    for (size_t i = 0; i < build.block_count; ++i) free(build.blocks[i].prompt);
+    for (size_t i = 0; i < build.agent_count; ++i) {
+        Agent *agent = &build.agents[i].config;
+        free((char *)agent->model);
+        free((char *)agent->prompt);
+        free((char *)agent->agent);
+        free((char *)agent->provider);
+        free((char *)agent->arg);
     }
+    free(build.sources);
+    free(build.blocks);
+    free(build.agents);
+    return result;
+}
 
-    void_publish(stage_header, published_header);
-    void_publish(stage_binary, binary);
-    fprintf(stderr, "void: published %s and %s\n", published_header, binary);
-    return EXIT_SUCCESS;
+static inline int void_build(const char *source, const char *const compiler[])
+{
+    const char *sources[] = {source, NULL};
+    return void_build_many(sources, compiler, VOID_DEFAULT_JOBS);
 }
 
 #endif
