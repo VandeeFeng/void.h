@@ -1,12 +1,14 @@
 #include <stdio.h>
-
 #include "void.h"
+
+#ifndef VOID_BLOCKS_INCLUDED
+#include ".void/VOID/main.h"
+#endif
 
 static const Agent example_agent = {
     .provider = "openrouter",
     .model = "openrouter/free",
     .prompt = "Return only portable C statements for insertion into the source. Do not edit files or use Markdown.",
-    .arg = "--no-tools"
 };
 
 int main(void)

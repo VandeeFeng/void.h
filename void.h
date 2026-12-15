@@ -15,7 +15,9 @@ typedef struct AgentBlock {
 } AgentBlock;
 
 #define AGENT_BLOCK(block) \
-    _Static_assert(0, "AGENT_BLOCK " #block " must be expanded with ./nob")
+    _Static_assert(_Generic(&(block), AgentBlock *: 1, const AgentBlock *: 1, default: 0), \
+        "AGENT_BLOCK requires an AgentBlock"); \
+    VOID_BLOCK_##block
 
 #ifdef VOID_BUILD
 
@@ -33,7 +35,7 @@ typedef struct AgentBlock {
 #include <unistd.h>
 
 #define VOID_DIR ".void"
-#define VOID_GENERATED VOID_DIR "/generated"
+#define VOID_GENERATED VOID_DIR "/VOID"
 #define VOID_OUTPUT VOID_DIR "/build"
 #define VOID_IDENTIFIER "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
 
@@ -116,34 +118,7 @@ static void void_print_arg(const char *arg)
     fputc('\'', stderr);
 }
 
-/* Mirror Phi's stdout to the log without changing the staged fragment. */
-static bool void_capture(int fd, FILE *fragment)
-{
-    char buffer[4096];
-    bool success = true;
-    char last = '\n';
-    for (;;) {
-        ssize_t length = read(fd, buffer, sizeof buffer);
-        if (length == 0) break;
-        if (length < 0) {
-            if (errno == EINTR) continue;
-            perror("void: read Phi output");
-            success = false;
-            break;
-        }
-        fwrite(buffer, 1, (size_t)length, stderr);
-        fflush(stderr);
-        if (success && fwrite(buffer, 1, (size_t)length, fragment) != (size_t)length) {
-            perror("void: write fragment");
-            success = false;
-        }
-        last = buffer[length - 1];
-    }
-    if (last != '\n') fputc('\n', stderr);
-    return success;
-}
-
-static bool void_run(const char *const args[], const char *output, const char *errors)
+static int void_run(const char *const args[], const char *output, const char *errors)
 {
     fputs("void: $", stderr);
     for (size_t i = 0; args[i]; ++i) {
@@ -154,62 +129,33 @@ static bool void_run(const char *const args[], const char *output, const char *e
     fputc('\n', stderr);
     fflush(stderr);
 
-    int stream[2];
-    FILE *fragment = NULL;
-    if (output) {
-        int fd = open(output, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (fd < 0) {
-            perror(output);
-            return false;
-        }
-        fragment = fdopen(fd, "w");
-        if (!fragment) {
-            perror(output);
-            close(fd);
-            return false;
-        }
-        if (pipe(stream) < 0) {
-            perror("void: pipe");
-            fclose(fragment);
-            return false;
-        }
-    }
-
     pid_t child = fork();
     if (child < 0) void_fail("fork failed");
     if (child == 0) {
-        if (fragment) {
-            close(stream[0]);
-            if (stream[1] != STDOUT_FILENO) {
-                if (dup2(stream[1], STDOUT_FILENO) < 0) {
-                    perror("void: redirect Phi output");
-                    _exit(126);
-                }
-                close(stream[1]);
-            }
-        }
         void_redirect(errors, STDERR_FILENO);
+        void_redirect(output, STDOUT_FILENO);
         execvp(args[0], (char *const *)args);
         perror(args[0]);
         _exit(127);
-    }
-
-    bool captured = true;
-    if (fragment) {
-        close(stream[1]);
-        captured = void_capture(stream[0], fragment);
-        close(stream[0]);
-        if (fclose(fragment) != 0) {
-            perror(output);
-            captured = false;
-        }
     }
 
     int status;
     while (waitpid(child, &status, 0) < 0) {
         if (errno != EINTR) void_fail("waitpid failed");
     }
-    return captured && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return status;
+}
+
+static bool void_phi_ok(int status)
+{
+    if (WIFEXITED(status)) {
+        int code = WEXITSTATUS(status);
+        if (code == 0) return true;
+        fprintf(stderr, "void: Phi exited with code %d\n", code);
+    } else if (WIFSIGNALED(status)) {
+        fprintf(stderr, "void: Phi terminated by signal %d\n", WTERMSIG(status));
+    }
+    return false;
 }
 
 /* The build reader accepts literal fields on separate lines, not C expressions. */
@@ -300,12 +246,12 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
 {
     if (!agent || !*agent) {
         args[2] = args[0];
-        return void_run(args + 2, output, NULL);
+        return void_phi_ok(void_run(args + 2, output, NULL));
     }
 
     char diagnostics[sizeof void_stage + sizeof "/phi.stderr"];
     snprintf(diagnostics, sizeof diagnostics, "%s/phi.stderr", void_stage);
-    bool success = void_run(args, output, diagnostics);
+    int status = void_run(args, output, diagnostics);
     FILE *errors = fopen(diagnostics, "r");
     if (!errors) void_fail("cannot read Phi diagnostics");
     unlink(diagnostics);
@@ -315,7 +261,8 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
     const char *prefix = "Error: unknown or invalid agent \"";
     size_t prefix_size = strlen(prefix);
     size_t name_size = strlen(agent);
-    int missing = !success && getline(&line, &capacity, errors) >= 0 &&
+    bool missing = WIFEXITED(status) && WEXITSTATUS(status) != 0 &&
+        getline(&line, &capacity, errors) >= 0 &&
         strncmp(line, prefix, prefix_size) == 0 &&
         strncmp(line + prefix_size, agent, name_size) == 0 &&
         strcmp(line + prefix_size + name_size, "\"\n") == 0;
@@ -326,11 +273,11 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
         while ((byte = fgetc(errors)) != EOF) fputc(byte, stderr);
     }
     fclose(errors);
-    if (!missing) return success;
+    if (!missing) return void_phi_ok(status);
 
     fprintf(stderr, "void: Phi Agent '%s' not found; retrying without --agent\n", agent);
     args[2] = args[0];
-    return void_run(args + 2, output, NULL);
+    return void_phi_ok(void_run(args + 2, output, NULL));
 }
 
 static bool void_run_override(const char *args[], const char *output,
@@ -347,33 +294,41 @@ static bool void_run_override(const char *args[], const char *output,
 
     void_mkdir(".phi");
     void_mkdir(".phi/agents");
-    if (mkdir(directory, 0700) < 0) {
-        if (errno == EEXIST) {
-            fprintf(stderr, "void: temporary Phi Agent directory already exists: %s\n", directory);
-        } else {
-            perror(directory);
-        }
+    if (mkdir(directory, 0700) < 0 && errno != EEXIST) {
+        perror(directory);
         return false;
     }
     char definition[sizeof directory + sizeof "/agent.md"];
+    char pending[sizeof directory + sizeof "/.agent-XXXXXX"];
     snprintf(definition, sizeof definition, "%s/agent.md", directory);
+    snprintf(pending, sizeof pending, "%s/.agent-XXXXXX", directory);
 
-    FILE *file = fopen(definition, "w");
-    int success = 0;
-    if (!file) {
-        perror(definition);
-    } else {
-        int written = fprintf(file, "---\nname: %s\ndescription: Generate C statements\n---\n%s\n", name, prompt);
-        if (fclose(file) != 0 || written < 0) {
-            fprintf(stderr, "void: cannot write temporary Phi Agent: %s\n", definition);
-        } else {
-            args[2] = name;
-            success = void_run(args, output, NULL);
-            args[2] = NULL;
-        }
-        unlink(definition);
+    int fd = mkstemp(pending);
+    if (fd < 0) {
+        perror(pending);
+        return false;
     }
-    rmdir(directory);
+    FILE *file = fdopen(fd, "w");
+    if (!file) {
+        perror(pending);
+        close(fd);
+        unlink(pending);
+        return false;
+    }
+    int written = fprintf(file, "---\nname: %s\ndescription: Generate C statements\n---\n%s\n", name, prompt);
+    if (fclose(file) != 0 || written < 0) {
+        fprintf(stderr, "void: cannot write Phi Agent: %s\n", definition);
+        unlink(pending);
+        return false;
+    }
+    if (rename(pending, definition) < 0) {
+        perror(definition);
+        unlink(pending);
+        return false;
+    }
+    args[2] = name;
+    bool success = void_phi_ok(void_run(args, output, NULL));
+    args[2] = NULL;
     return success;
 }
 
@@ -422,7 +377,8 @@ static void void_generate(const char *path, const char *id, const char *source,
     const char *agent_name, const Agent *agent, const char *block_prompt)
 {
     const char *format = "Implement only AGENT_BLOCK(%s) in the attached C source. "
-        "Print only the C statements for that position, without Markdown or explanation.\n\nTask: %s";
+        "Print only the C statements for that position, without preprocessor directives, "
+        "escaped newlines, Markdown or explanation.\n\nTask: %s";
     size_t prompt_size = strlen(format) + strlen(id) + strlen(block_prompt) + 1;
     char *prompt = malloc(prompt_size);
     if (!prompt) void_fail("out of memory");
@@ -501,7 +457,6 @@ static void void_generate(const char *path, const char *id, const char *source,
     args[count++] = source;
     args[count++] = prompt;
     args[count] = NULL;
-    fprintf(stderr, "void: generating AGENT_BLOCK(%s)\n", id);
     bool success;
     if (agent->prompt && !options[AGENT].enabled) {
         if (!agent->prompt[strspn(agent->prompt, " \t\r\n")]) {
@@ -531,7 +486,67 @@ static void void_generate(const char *path, const char *id, const char *source,
         fprintf(stderr, "void: Phi produced no code for AGENT_BLOCK(%s)\n", id);
         exit(EXIT_FAILURE);
     }
-    fprintf(stderr, "void: staged fragment %s\n", path);
+}
+
+static void void_write_block(FILE *header, const char *id, const char *path)
+{
+    FILE *fragment = fopen(path, "r");
+    if (!fragment) void_fail("cannot read generated fragment");
+
+    fprintf(header, "#define VOID_BLOCK_%s", id);
+    char *line = NULL;
+    size_t capacity = 0;
+    bool in_comment = false;
+    size_t line_number = 0;
+    ssize_t length;
+    while ((length = getline(&line, &capacity, fragment)) >= 0) {
+        ++line_number;
+        while (length > 0 && isspace((unsigned char)line[length - 1])) --length;
+        if ((length > 0 && line[length - 1] == '\\') ||
+            (length >= 3 && memcmp(line + length - 3, "?" "?/", 3) == 0)) {
+            fprintf(stderr, "void: AGENT_BLOCK(%s): escaped newline on generated line %zu\n",
+                id, line_number);
+            exit(EXIT_FAILURE);
+        }
+        char quote = 0;
+        char *end = line;
+        for (; *end && *end != '\n'; ++end) {
+            if (in_comment) {
+                if (end[0] == '*' && end[1] == '/') {
+                    in_comment = false;
+                    ++end;
+                }
+            } else if (quote) {
+                if (*end == quote) quote = 0;
+                else if (*end == '\\' && end[1] && end[1] != '\n') ++end;
+            } else if (*end == '"' || *end == '\'') {
+                quote = *end;
+            } else if (end[0] == '/' && end[1] == '*') {
+                in_comment = true;
+                ++end;
+            } else if (end[0] == '/' && end[1] == '/') {
+                break; /* A line comment would consume the rest of the macro. */
+            } else if (*end == '#' || (end[0] == '%' && end[1] == ':') ||
+                strncmp(end, "?" "?=", 3) == 0) {
+                fprintf(stderr, "void: AGENT_BLOCK(%s): generated line %zu contains a preprocessor directive; "
+                    "put includes in the source file\n", id, line_number);
+                exit(EXIT_FAILURE);
+            }
+        }
+        while (end > line && isspace((unsigned char)end[-1])) --end;
+        if (end > line) {
+            fputs(" \\\n", header);
+            fwrite(line, 1, (size_t)(end - line), header);
+        }
+    }
+    if (in_comment) {
+        fprintf(stderr, "void: AGENT_BLOCK(%s): unterminated comment in generated code\n", id);
+        exit(EXIT_FAILURE);
+    }
+    fputc('\n', header);
+    free(line);
+    if (ferror(fragment) || !feof(fragment)) void_fail("cannot read generated fragment");
+    fclose(fragment);
 }
 
 /* The caller supplies a NULL-terminated compiler command without input or output paths. */
@@ -553,9 +568,8 @@ static int void_build(const char *source, const char *const compiler[])
         return EXIT_FAILURE;
     }
 
-    char fragments[256], combined[256], binary[256];
-    snprintf(fragments, sizeof fragments, VOID_GENERATED "/%s", name);
-    snprintf(combined, sizeof combined, VOID_OUTPUT "/%s", name);
+    char published_header[256], binary[256];
+    snprintf(published_header, sizeof published_header, VOID_GENERATED "/%.*s.h", (int)name_length - 2, name);
     snprintf(binary, sizeof binary, VOID_OUTPUT "/%.*s", (int)name_length - 2, name);
     void_mkdir(VOID_DIR);
     void_mkdir(VOID_GENERATED);
@@ -571,8 +585,8 @@ static int void_build(const char *source, const char *const compiler[])
     void_mkdir(stage_generated);
     void_mkdir(void_stage_fragments);
     void_mkdir(stage_build);
-    char stage_source[256], stage_binary[256];
-    snprintf(stage_source, sizeof stage_source, "%s/%s", stage_build, name);
+    char stage_header[sizeof void_stage_fragments + sizeof "/blocks.h"], stage_binary[256];
+    snprintf(stage_header, sizeof stage_header, "%s/blocks.h", void_stage_fragments);
     snprintf(stage_binary, sizeof stage_binary, "%s/%.*s", stage_build, (int)name_length - 2, name);
 
     char *attachment = malloc(strlen(source) + 4);
@@ -581,8 +595,9 @@ static int void_build(const char *source, const char *const compiler[])
 
     FILE *decls = fopen(source, "r");
     if (!decls) void_fail("cannot read declarations");
-    FILE *output = fopen(stage_source, "w");
-    if (!output) void_fail("cannot write combined source");
+    FILE *header = fopen(stage_header, "w");
+    if (!header) void_fail("cannot write generated header");
+    fputs("#ifndef VOID_BLOCKS_INCLUDED\n#define VOID_BLOCKS_INCLUDED\n", header);
 
     char *line = NULL;
     size_t capacity = 0;
@@ -591,14 +606,19 @@ static int void_build(const char *source, const char *const compiler[])
         int end = 0;
         if (sscanf(line, " AGENT_BLOCK( %120[" VOID_IDENTIFIER "] ); %n", id, &end) == 1 &&
             end && !line[end]) {
+            char fragment[512];
+            snprintf(fragment, sizeof fragment, "%s/%s.inc", void_stage_fragments, id);
+            if (access(fragment, F_OK) == 0) {
+                fprintf(stderr, "void: duplicate AGENT_BLOCK(%s)\n", id);
+                exit(EXIT_FAILURE);
+            }
+
             long limit = ftell(input) - (long)strlen(line);
             char *agent = NULL, *block_prompt = NULL, *model = NULL, *agent_prompt = NULL;
             char *phi_agent = NULL, *provider = NULL, *arg = NULL;
             void_read_decl(decls, limit, "AgentBlock", id, ".agent", &agent, &block_prompt, NULL, NULL, NULL);
             void_read_decl(decls, limit, "Agent", agent, ".model", &model, &agent_prompt,
                 &phi_agent, &provider, &arg);
-            char fragment[512];
-            snprintf(fragment, sizeof fragment, "%s/%s.inc", void_stage_fragments, id);
             const Agent config = {
                 .model = model, .prompt = agent_prompt, .agent = phi_agent, .provider = provider, .arg = arg
             };
@@ -610,12 +630,8 @@ static int void_build(const char *source, const char *const compiler[])
             free(block_prompt);
             free(model);
             free(agent_prompt);
-            fprintf(output,
-                "_Static_assert(_Generic(&(%s), AgentBlock *: 1, const AgentBlock *: 1, default: 0), "
-                "\"AGENT_BLOCK requires an AgentBlock\");\n"
-                "#include \"../generated/%s/%s.inc\"\n", id, name, id);
-        } else {
-            fputs(line, output);
+            void_write_block(header, id, fragment);
+            fprintf(stderr, "void: staged fragment %s\n", fragment);
         }
     }
     if (ferror(input) || !feof(input)) void_fail("cannot read source");
@@ -623,12 +639,10 @@ static int void_build(const char *source, const char *const compiler[])
     fclose(decls);
     free(line);
     free(attachment);
-    if (ferror(output) || fclose(output) != 0) void_fail("cannot write combined source");
+    fputs("#endif\n", header);
+    if (ferror(header) || fclose(header) != 0) void_fail("cannot write generated header");
 
-    size_t dir_length = slash ? (size_t)(slash - source) + 1 : 1;
-    char *source_dir = strndup(slash ? source : ".", dir_length);
-    if (!source_dir) void_fail("out of memory");
-    const char *paths[] = {"-iquote", source_dir, stage_source, "-o", stage_binary, NULL};
+    const char *paths[] = {"-include", stage_header, source, "-o", stage_binary, NULL};
     size_t compiler_count = 0;
     while (compiler[compiler_count]) ++compiler_count;
     const char **args = malloc(compiler_count * sizeof *args + sizeof paths);
@@ -636,30 +650,16 @@ static int void_build(const char *source, const char *const compiler[])
     memcpy(args, compiler, compiler_count * sizeof *args);
     memcpy(args + compiler_count, paths, sizeof paths);
     fprintf(stderr, "void: compiling and linking %s\n", source);
-    bool success = void_run(args, NULL, NULL);
+    int status = void_run(args, NULL, NULL);
     free(args);
-    free(source_dir);
-    if (!success) {
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fputs("void: compilation or linking failed\n", stderr);
         return EXIT_FAILURE;
     }
 
-    void_mkdir(fragments);
-    DIR *directory = opendir(void_stage_fragments);
-    if (!directory) void_fail("cannot read staged fragments");
-    struct dirent *entry;
-    while ((entry = readdir(directory))) {
-        if (entry->d_name[0] == '.') continue;
-        char from[sizeof void_stage_fragments + sizeof entry->d_name + 1];
-        char to[sizeof fragments + sizeof entry->d_name + 1];
-        snprintf(from, sizeof from, "%s/%s", void_stage_fragments, entry->d_name);
-        snprintf(to, sizeof to, "%s/%s", fragments, entry->d_name);
-        void_publish(from, to);
-    }
-    closedir(directory);
-    void_publish(stage_source, combined);
+    void_publish(stage_header, published_header);
     void_publish(stage_binary, binary);
-    fprintf(stderr, "void: published %s, %s and %s\n", fragments, combined, binary);
+    fprintf(stderr, "void: published %s and %s\n", published_header, binary);
     return EXIT_SUCCESS;
 }
 

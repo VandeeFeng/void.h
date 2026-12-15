@@ -5,10 +5,10 @@ Declare an `Agent` and an `AgentBlock` with C initializers. `AGENT_BLOCK(block);
 `Agent.provider` and `Agent.model` select the Phi provider and model. When `.provider` is omitted, the build does not pass `--provider`; Phi selects the provider. `AgentBlock.prompt` supplies the task. Agent selection follows this order:
 
 1. If `.arg` supplies `--agent`, use that name.
-2. Otherwise, if `Agent.prompt` is set, use it as the definition of a temporary project Agent under `.phi/agents/`. The override must not be empty. The temporary Agent is named `void-<agent-variable>` (for example, `void-example-agent`). Uppercase letters become lowercase and underscores become hyphens. The directory is removed after generation; an existing directory with the same name is not overwritten.
+2. Otherwise, if `Agent.prompt` is set, write it to `.phi/agents/void-<agent-variable>/agent.md` before invoking Phi. The override must not be empty. Uppercase letters become lowercase and underscores become hyphens. Each generation replaces `agent.md`; other files in the directory are left alone.
 3. Otherwise, use `Agent.agent` if set. If no Agent is selected or the named Agent is not found, generate without `--agent`. Other Phi errors fail the build.
 
-Each Phi invocation attaches the source file passed to `void_build`. The default tools are `bash`, `read`, `edit`, and `write`.
+Each Phi invocation attaches the source file passed to `void_build`. The default tools are `bash`, `read`.
 
 Use `Agent.arg` to override Phi options, for example `.arg = "--temperature 0.2 --max-tokens=2048 --tools read,edit"`. Use whitespace-separated options with `--option value` or `--option=value`; shell quoting and expansion are not supported. Unknown or malformed options are silently ignored. The last valid value wins, and `--agent` overrides both `.agent` and the temporary Agent selected by `.prompt`.
 
@@ -26,11 +26,27 @@ cc -o nob nob.c
 ./.void/build/main
 ```
 
-After bootstrapping, run `./nob` for each build. `nob.c` selects the source and compiler arguments; `void.h` handles generation, compilation, and publishing without depending on [nob.h](https://github.com/tsoding/nob.h). It replaces the generated fragments, `.void/build/main.c`, and `.void/build/main` only after compilation and linking succeed. A Phi or compiler failure leaves the previous successful outputs in place. The original `main.c` is unchanged. Review `.void/generated/main.c/print_fibonacci.inc` before running the demo, which should print the Fibonacci terms from 1 through 200 inclusive (from `1`, `1` through `144`), one per line.
+`./nob` asks Phi for C statements, packs them into `.void/VOID/main.h`, and compiles the original `main.c` with the staged header. The preprocessor expands `AGENT_BLOCK(print_fibonacci)` at the call site, so the generated statements can use `min_value` and `max_value`. No rewritten `.c` file is needed.
 
-Build logs go to stderr and show the Phi invocation (without the prompt), generated C, the full compiler command, and the published paths. Phi output is shown as it arrives and also saved to the staged fragment. Named Agent diagnostics are buffered until Phi exits so the build can detect an unknown Agent and retry.
+Only `.void/VOID/main.h` and `.void/build/main` are published after compilation and linking succeed. A Phi or compiler failure leaves previous outputs in place. A failed Phi invocation, empty output, or preprocessor directive in a generated block stops generation before the next block and before compilation. Review the generated code in `.void/VOID/main.h` before running the demo; it should print the Fibonacci terms from 1 through 200 inclusive, including the repeated `1`.
 
-The prototype reads declarations from the same source file before the marker. Use one initializer field per line and string literals for `Agent` fields and `AgentBlock.prompt`. Set `AgentBlock.agent` to `&agent_name`. Put each marker on its own line. Use unique source basenames and block names. Plain `cc main.c` cannot invoke Phi from a header; use a build entry point such as `./nob`.
+Once the header exists, recompile with the generated code without invoking Phi:
+
+```sh
+./nob rebuild
+```
+
+Alternatively, compile directly without Nob:
+
+```sh
+cc -std=c11 main.c -o .void/build/main
+```
+
+Run `./nob` again to regenerate the header after changing a prompt or its source context.
+
+Build logs show the Phi command (with the prompt replaced by `<prompt>`), staged fragment paths, the compiler command, and the final header and executable paths on success. Generated C is not echoed; it is saved to temporary `.inc` fragments that are removed when the build exits. Phi and compiler diagnostics remain visible. Named Agent diagnostics are buffered until Phi exits so the build can detect an unknown Agent and retry.
+
+The generator reads declarations from the same source file before the marker. Use one initializer field per line and string literals for `Agent` fields and `AgentBlock.prompt`. Set `AgentBlock.agent` to `&agent_name`. Put each marker on its own line. Use unique source basenames and block names. Generated blocks are statements, not preprocessor directives. A standard C macro cannot call Phi or inject an `#include` when it expands; generation happens before compilation.
 
 ## Build without Nob
 
@@ -48,4 +64,4 @@ int main(void)
 }
 ```
 
-Pass the compiler and its flags as a null-terminated array. `void_build` adds the include directory and staged input and output paths.
+Pass the compiler and its flags as a null-terminated array. `void_build` passes the original source, `-include` with the staged header, and the staged binary path. To support direct compilation after generation, include `.void/VOID/<source-name>.h` (with the `.c` extension removed) in your source under `#ifndef VOID_BLOCKS_INCLUDED`, as in `main.c`.
