@@ -1,5 +1,9 @@
 /.void/
 /nob
 /nob.old
+/example/.void/
+/example/nob
+/example/nob.old
+/example/.phi/
 /.phi/*
 !/.phi/settings.json

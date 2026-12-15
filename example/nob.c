@@ -3,7 +3,7 @@
 #include "nob.h"
 
 #define VOID_BUILD
-#include "void.h"
+#include "../void.h"
 
 static bool is_c_source(const char *path)
 {
@@ -113,7 +113,7 @@ static void print_help(void)
 
 int main(int argc, char **argv)
 {
-    NOB_GO_REBUILD_URSELF_PLUS(argc, argv, "nob.h", "void.h");
+    NOB_GO_REBUILD_URSELF_PLUS(argc, argv, "nob.h", "../void.h");
 
     if (argc > 1 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
         if (argc != 2) {

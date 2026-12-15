@@ -1,5 +1,5 @@
 #include <stdio.h>
-#include "void.h"
+#include "../void.h"
 
 #ifndef VOID_BLOCKS_INCLUDED
 #include ".void/VOID/main.h"

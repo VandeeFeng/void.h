@@ -22,7 +22,7 @@ typedef struct AgentBlock {
 } AgentBlock;
 ```
 
-`AGENT_BLOCK(block);` marks where the generated statements go. See [main.c](./main.c) for a complete example.
+`AGENT_BLOCK(block);` marks where the generated statements go. See [main.c](./example/main.c) for a complete example.
 
 **Agent selection** (first match wins):
 
@@ -50,9 +50,10 @@ Phi inherits `PHI_CONFIG_DIR` from the environment. If unset, Phi uses its defau
 
 ## Demo
 
-On a POSIX system with a C compiler, install Phi and configure OpenRouter credentials. From the project root, build with [Nob](https://github.com/tsoding/nob.h):
+On a POSIX system with a C compiler, install Phi and configure OpenRouter credentials. From the `example` directory, build with [Nob](https://github.com/tsoding/nob.h):
 
 ```sh
+cd example
 cc -o nob nob.c
 ./nob
 ```
@@ -73,7 +74,7 @@ To generate headers without compiling or linking:
 ./nob void -d ./src/       # Sources in src and its subdirectories, if present
 ```
 
-Directory paths are relative to the project root; `src`, `src/`, `./src`, and `./src/` are equivalent. Scoped generation can use global Agents defined elsewhere in the project, but only updates headers for the selected sources. Source discovery skips the root `nob.c`, the `.git`, `.phi`, and `.void` directories, and symlinks encountered during traversal.
+Directory paths are relative to the working directory (`example` for the demo); `src`, `src/`, `./src`, and `./src/` are equivalent. Scoped generation can use global Agents defined elsewhere in the project, but only updates headers for the selected sources. Source discovery skips the root `nob.c`, the `.git`, `.phi`, and `.void` directories, and symlinks encountered during traversal.
 
 Logs show commands, diagnostics, and published paths, but hide prompts (`<prompt>`) and generated C. Temporary `.inc` files are removed on exit. Named Agent diagnostics are buffered to detect when to retry without `--agent`.
 
@@ -104,12 +105,12 @@ Each Agent gets one job for all its blocks and their distinct source attachments
 
 ## Build without Nob
 
-Compile a separate build entry point from the project root:
+Compile a separate build entry point from the `example` directory:
 
 ```c
 #define _POSIX_C_SOURCE 200809L
 #define VOID_BUILD
-#include "void.h"
+#include "../void.h"
 
 int main(void)
 {
@@ -121,8 +122,8 @@ int main(void)
 
 Pass null-terminated arrays for the sources and compiler command, and a positive job limit. Each source uses its own staged header; `void_build` uses `-include` for a single source.
 
-For direct compilation after generation, include `.void/VOID/<source-basename>.h` (without `.c`) under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./main.c).
+For direct compilation after generation, include `.void/VOID/<source-basename>.h` (without `.c`) under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./example/main.c).
 
 ## License
 
-This project is licensed under the [MIT License](./LICENSE). The bundled [nob.h](./nob.h) retains its original license notices.
+This project is licensed under the [MIT License](./LICENSE). The bundled [nob.h](./example/nob.h) retains its original license notices.
