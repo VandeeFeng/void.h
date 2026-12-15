@@ -63,12 +63,17 @@ cc -o nob nob.c
 ./.void/build/main
 ```
 
-The demo prints Fibonacci, arithmetic, and geometric sequences within 1–100. Rerun `./nob` after changing a prompt or its source context. To reuse the generated headers without invoking Phi, use either command:
+The demo prints Fibonacci, arithmetic, and geometric sequences within 1–100. Rerun `./nob` after changing a prompt or its source context. Use `./nob build` to compile and link the demo with its existing generated headers, without invoking Phi. Run `./nob help`, `./nob -h`, or `./nob --help` for the command list and examples.
+
+To generate headers without compiling or linking:
 
 ```sh
-./nob rebuild
-cc -std=c11 main.c geometric.c -o .void/build/main
+./nob void                 # All project C sources with AGENT_BLOCKs
+./nob void -f geometric.c  # Only this source
+./nob void -d ./src/       # Sources in src and its subdirectories, if present
 ```
+
+Directory paths are relative to the project root; `src`, `src/`, `./src`, and `./src/` are equivalent. Scoped generation can use global Agents defined elsewhere in the project, but only updates headers for the selected sources. Source discovery skips the root `nob.c`, the `.git`, `.phi`, and `.void` directories, and symlinks encountered during traversal.
 
 Logs show commands, diagnostics, and published paths, but hide prompts (`<prompt>`) and generated C. Temporary `.inc` files are removed on exit. Named Agent diagnostics are buffered to detect when to retry without `--agent`.
 

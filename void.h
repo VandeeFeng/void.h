@@ -535,6 +535,7 @@ typedef struct Void_Source {
     char header[128];
     char wrapper[128];
     size_t first_block, block_count;
+    bool selected;
 } Void_Source;
 
 typedef struct Void_Decl {
@@ -624,6 +625,7 @@ static void void_scan(Void_Build *build, size_t source_index)
         int end = 0;
         if (sscanf(line, " AGENT_BLOCK( %120[" VOID_IDENTIFIER "] ); %n", name, &end) == 1 &&
             end && !line[end]) {
+            if (!source->selected) continue;
             Void_Block *decl = NULL;
             bool duplicate = false;
             for (size_t i = 0; i < decl_count; ++i) {
@@ -662,7 +664,8 @@ static void void_scan(Void_Build *build, size_t source_index)
         while (isspace((unsigned char)*decl)) ++decl;
         bool is_agent = !strncmp(decl, "Agent", 5) && isspace((unsigned char)decl[5]);
         if (is_agent) decl += 5;
-        else if (!strncmp(decl, "AgentBlock", 10) && isspace((unsigned char)decl[10])) decl += 10;
+        else if (source->selected && !strncmp(decl, "AgentBlock", 10) &&
+            isspace((unsigned char)decl[10])) decl += 10;
         else continue;
         end = 0;
         if (sscanf(decl, " %120[" VOID_IDENTIFIER "] = {%n", name, &end) != 1 || !end) continue;
@@ -908,10 +911,11 @@ static bool void_run_jobs(const Void_Build *build, size_t limit)
     return success;
 }
 
-static void void_stage_headers(Void_Build *build)
+static void void_stage_headers(const Void_Build *build)
 {
     for (size_t i = 0; i < build->source_count; ++i) {
-        Void_Source *source = &build->sources[i];
+        const Void_Source *source = &build->sources[i];
+        if (!source->published[0]) continue;
         FILE *header = fopen(source->header, "w");
         if (!header) void_fail("cannot write generated header");
         fputs("#ifndef VOID_BLOCKS_INCLUDED\n#define VOID_BLOCKS_INCLUDED\n", header);
@@ -929,22 +933,47 @@ static void void_stage_headers(Void_Build *build)
         }
         fputs("#endif\n", header);
         void_close_output(header, "cannot write generated header");
-        if (build->source_count == 1) continue;
-
-        // Each wrapper is its own translation unit with only that source's generated macros.
-        FILE *wrapper = fopen(source->wrapper, "w");
-        if (!wrapper) void_fail("cannot write staged compiler input");
-        const char *header_name = strrchr(source->header, '/') + 1;
-        fprintf(wrapper, "#include \"%s\"\n#include \"%s%s\"\n", header_name,
-            source->path[0] == '/' ? "" : "../../../", source->path);
-        void_close_output(wrapper, "cannot write staged compiler input");
     }
 }
 
-/* Both commands are NULL-terminated. The first source names the executable. */
-static int void_build_many(const char *const sources[], const char *const compiler[], size_t jobs)
+static bool void_compile_stage(const Void_Build *build, const char *const compiler[],
+    const char *executable)
 {
-    if (!compiler || !compiler[0] || !*compiler[0]) void_fail("expected a compiler command");
+    size_t count = 0;
+    while (compiler[count]) ++count;
+    const char **args = calloc(count + build->source_count + 5, sizeof *args);
+    if (!args) void_fail("out of memory");
+    memcpy(args, compiler, count * sizeof *args);
+    if (build->source_count == 1) {
+        args[count++] = "-include";
+        args[count++] = build->sources[0].header;
+        args[count++] = build->sources[0].attachment + 1;
+    } else {
+        for (size_t i = 0; i < build->source_count; ++i) {
+            const Void_Source *source = &build->sources[i];
+            // Each translation unit needs only its own generated macros.
+            FILE *wrapper = fopen(source->wrapper, "w");
+            if (!wrapper) void_fail("cannot write staged compiler input");
+            const char *header_name = strrchr(source->header, '/') + 1;
+            fprintf(wrapper, "#include \"%s\"\n#include \"%s%s\"\n", header_name,
+                source->path[0] == '/' ? "" : "../../../", source->path);
+            void_close_output(wrapper, "cannot write staged compiler input");
+            args[count++] = source->wrapper;
+        }
+    }
+    args[count++] = "-o";
+    args[count] = executable;
+    fprintf(stderr, "void: compiling and linking %zu source file(s)\n", build->source_count);
+    int status = void_run(args, NULL, NULL);
+    free(args);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+    fputs("void: compilation or linking failed\n", stderr);
+    return false;
+}
+
+static int void_process(const char *const sources[], const bool selected[],
+    const char *const compiler[], size_t jobs)
+{
     if (!sources || !sources[0]) void_fail("expected at least one C source");
     if (!jobs) void_fail("expected at least one Phi worker");
 
@@ -965,6 +994,11 @@ static int void_build_many(const char *const sources[], const char *const compil
     for (size_t i = 0; i < build.source_count; ++i) {
         Void_Source *source = &build.sources[i];
         source->path = sources[i];
+        source->selected = !selected || selected[i];
+        if (!compiler) {
+            void_scan(&build, i);
+            if (!source->block_count) continue;
+        }
         const char *slash = strrchr(source->path, '/');
         const char *name = slash ? slash + 1 : source->path;
         size_t length = strlen(name);
@@ -972,7 +1006,8 @@ static int void_build_many(const char *const sources[], const char *const compil
             strspn(name, VOID_IDENTIFIER ".-") != length) {
             void_fail("expected a .c filename using letters, digits, _, . or -");
         }
-        if (build.source_count > 1 && (strpbrk(source->path, "\"\\\r\n") || strstr(source->path, "??"))) {
+        if (compiler && build.source_count > 1 &&
+            (strpbrk(source->path, "\"\\\r\n") || strstr(source->path, "??"))) {
             void_fail("multi-source paths cannot contain quotes, backslashes, newlines or trigraphs");
         }
         snprintf(source->published, sizeof source->published, VOID_GENERATED "/%.*s.h", (int)length - 2, name);
@@ -987,7 +1022,7 @@ static int void_build_many(const char *const sources[], const char *const compil
         source->attachment = malloc(strlen(source->path) + 4);
         if (!source->attachment) void_fail("out of memory");
         sprintf(source->attachment, "%s%s", source->path[0] == '/' ? "@" : "@./", source->path);
-        void_scan(&build, i);
+        if (compiler) void_scan(&build, i);
     }
     void_group(&build);
     int result = EXIT_FAILURE;
@@ -995,33 +1030,18 @@ static int void_build_many(const char *const sources[], const char *const compil
         void_stage_headers(&build);
         char executable[128];
         snprintf(executable, sizeof executable, "%s/program", void_stage);
-        size_t count = 0;
-        while (compiler[count]) ++count;
-        const char **args = calloc(count + build.source_count + 5, sizeof *args);
-        if (!args) void_fail("out of memory");
-        memcpy(args, compiler, count * sizeof *args);
-        if (build.source_count == 1) {
-            args[count++] = "-include";
-            args[count++] = build.sources[0].header;
-            args[count++] = build.sources[0].attachment + 1;
-        } else {
-            for (size_t i = 0; i < build.source_count; ++i) args[count++] = build.sources[i].wrapper;
-        }
-        args[count++] = "-o";
-        args[count] = executable;
-        fprintf(stderr, "void: compiling and linking %zu source file(s)\n", build.source_count);
-        int status = void_run(args, NULL, NULL);
-        free(args);
-        if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (!compiler || void_compile_stage(&build, compiler, executable)) {
             for (size_t i = 0; i < build.source_count; ++i) {
-                void_publish(build.sources[i].header, build.sources[i].published);
-                fprintf(stderr, "void: published %s\n", build.sources[i].published);
+                const Void_Source *source = &build.sources[i];
+                if (!source->published[0]) continue;
+                void_publish(source->header, source->published);
+                fprintf(stderr, "void: published %s\n", source->published);
             }
-            void_publish(executable, binary);
-            fprintf(stderr, "void: published %s\n", binary);
+            if (compiler) {
+                void_publish(executable, binary);
+                fprintf(stderr, "void: published %s\n", binary);
+            }
             result = EXIT_SUCCESS;
-        } else {
-            fputs("void: compilation or linking failed\n", stderr);
         }
     }
     void_clean_stage();
@@ -1039,6 +1059,18 @@ static int void_build_many(const char *const sources[], const char *const compil
     free(build.blocks);
     free(build.agents);
     return result;
+}
+
+/* Commands are NULL-terminated. The first source names the executable. */
+static int void_build_many(const char *const sources[], const char *const compiler[], size_t jobs)
+{
+    if (!compiler || !compiler[0] || !*compiler[0]) void_fail("expected a compiler command");
+    return void_process(sources, NULL, compiler, jobs);
+}
+
+static inline int void_generate_many(const char *const sources[], const bool selected[], size_t jobs)
+{
+    return void_process(sources, selected, NULL, jobs);
 }
 
 static inline int void_build(const char *source, const char *const compiler[])

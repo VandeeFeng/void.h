@@ -1,3 +1,5 @@
 /.void/
 /nob
 /nob.old
+/.phi/*
+!/.phi/settings.json
