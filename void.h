@@ -1,6 +1,6 @@
 /* void.h - MIT License - https://github.com/VandeeFeng/void.h
 
-   Use Phi to generate C statements for AGENT_BLOCK markers at build time.
+   Use Phi to generate C snippets for AGENT_BLOCK markers at build time.
 
    # Quick Example
 
@@ -349,7 +349,7 @@ static bool void_run_override(const char *args[], const char *output,
         unlink(pending);
         return false;
     }
-    int written = fprintf(file, "---\nname: %s\ndescription: Generate C statements\n---\n%s\n", agent_name, prompt);
+    int written = fprintf(file, "---\nname: %s\ndescription: Generate C snippets\n---\n%s\n", agent_name, prompt);
     if (fclose(file) != 0 || written < 0) {
         fprintf(stderr, "void: cannot write Phi Agent: %s\n", definition);
         unlink(pending);
@@ -857,6 +857,18 @@ static void void_unpack_batch(const Void_Build *build, const Void_Decl *agent, F
     free(line);
 }
 
+static const char void_batch_prompt[] =
+    "Implement all listed AGENT_BLOCKs in order. For each, print a line @@VOID_BLOCK N@@ "
+    "(N is the listed number), then its C snippet, then a line @@VOID_END@@. "
+    "Do not print any other text. Do not edit files or use preprocessor directives "
+    "(including #include and #define), escaped newlines or Markdown.\n";
+
+static const char void_single_prompt[] =
+    "Implement only AGENT_BLOCK(%s) in the attached C source. "
+    "Print only the C snippet for that position, not a complete file or function. "
+    "Do not emit #include, #define, other preprocessor directives, escaped newlines, "
+    "Markdown or explanation.\n\nTask: %s";
+
 static void void_generate_job(const Void_Build *build, size_t job)
 {
     const Void_Decl *agent = &build->agents[job];
@@ -869,10 +881,7 @@ static void void_generate_job(const Void_Build *build, size_t job)
     if (!message || !attachments) void_fail("cannot allocate Phi request");
     size_t attachment_count = 0, previous = SIZE_MAX, number = 0;
     if (agent->block_count > 1) {
-        fputs("Implement all listed AGENT_BLOCKs in order. For each, print a line @@VOID_BLOCK N@@ "
-            "(N is the listed number), then its C statements, then a line @@VOID_END@@. "
-            "Do not print any other text. Do not edit files or use preprocessor directives "
-            "(including #include and #define), escaped newlines or Markdown.\n", message);
+        fputs(void_batch_prompt, message);
     }
     for (size_t i = agent->first_block; i != SIZE_MAX; i = build->blocks[i].next) {
         const Void_Block *block = &build->blocks[i];
@@ -880,10 +889,7 @@ static void void_generate_job(const Void_Build *build, size_t job)
         if (block->source != previous) attachments[attachment_count++] = source->attachment;
         previous = block->source;
         if (agent->block_count == 1) {
-            fprintf(message, "Implement only AGENT_BLOCK(%s) in the attached C source. "
-                "Print only the C statements for that position, not a complete file or function. "
-                "Do not emit #include, #define, other preprocessor directives, escaped newlines, "
-                "Markdown or explanation.\n\nTask: %s", block->name, block->prompt);
+            fprintf(message, void_single_prompt, block->name, block->prompt);
         } else {
             fprintf(message, "\n%zu. %s: AGENT_BLOCK(%s)\nTask: %s\n",
                 ++number, source->path, block->name, block->prompt);
