@@ -52,6 +52,12 @@ static void void_fail(const char *message)
     exit(EXIT_FAILURE);
 }
 
+static void void_close_output(FILE *file, const char *message)
+{
+    bool failed = ferror(file);
+    if (fclose(file) != 0 || failed) void_fail(message);
+}
+
 static void void_mkdir(const char *path)
 {
     if (mkdir(path, 0777) < 0 && errno != EEXIST) {
@@ -124,6 +130,15 @@ static void void_print_arg(FILE *log, const char *arg)
     fputc('\'', log);
 }
 
+static pid_t void_wait(pid_t child, int *status, int flags)
+{
+    pid_t result;
+    do {
+        result = waitpid(child, status, flags);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
 static int void_run(const char *const args[], const char *output, const char *errors)
 {
     char *line = NULL;
@@ -137,7 +152,7 @@ static int void_run(const char *const args[], const char *output, const char *er
         else void_print_arg(log, args[i]);
     }
     fputc('\n', log);
-    if (ferror(log) || fclose(log) != 0) void_fail("cannot format command log");
+    void_close_output(log, "cannot format command log");
     // Emit the complete command in one write instead of interleaving arguments from workers.
     ssize_t written;
     do {
@@ -156,9 +171,7 @@ static int void_run(const char *const args[], const char *output, const char *er
     }
 
     int status;
-    while (waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) void_fail("waitpid failed");
-    }
+    if (void_wait(child, &status, 0) < 0) void_fail("waitpid failed");
     return status;
 }
 
@@ -237,8 +250,11 @@ static bool void_run_phi(const char *args[], const char *output, const char *age
     free(line);
     if (!missing) {
         rewind(errors);
-        int byte;
-        while ((byte = fgetc(errors)) != EOF) fputc(byte, stderr);
+        char buffer[4096];
+        size_t length;
+        while ((length = fread(buffer, 1, sizeof buffer, errors)) > 0) {
+            fwrite(buffer, 1, length, stderr);
+        }
     }
     fclose(errors);
     if (!missing) return void_phi_ok(status);
@@ -364,11 +380,14 @@ static void void_generate(const char *path, const char *agent_name, const char *
         {"--log-file", NULL, VOID_TEXT, NULL, false},
     };
     const size_t option_count = sizeof options / sizeof *options;
-    char *extra = strdup(agent->arg ? agent->arg : "");
-    if (!extra) void_fail("out of memory");
+    char *extra = NULL;
+    if (agent->arg && *agent->arg) {
+        extra = strdup(agent->arg);
+        if (!extra) void_fail("out of memory");
+    }
     const char *space = " \t\r\n\v\f";
     char *state = NULL;
-    char *word = strtok_r(extra, space, &state);
+    char *word = extra ? strtok_r(extra, space, &state) : NULL;
     while (word) {
         if (!strcmp(word, "--")) break;
         char *value = strchr(word, '=');
@@ -430,18 +449,18 @@ static void void_generate(const char *path, const char *agent_name, const char *
     }
 }
 
-static void void_write_block(FILE *header, const char *id, FILE *fragment, const char *terminator)
+static void void_write_block(FILE *header, const char *id, FILE *fragment,
+    const char *terminator, char **buffer, size_t *capacity)
 {
     fprintf(header, "#define VOID_BLOCK_%s", id);
-    char *line = NULL;
-    size_t capacity = 0;
     bool in_comment = false;
     bool nonempty = false;
     size_t line_number = 0;
     ssize_t length;
     bool closed = false;
     size_t terminator_length = terminator ? strlen(terminator) : 0;
-    while ((length = getline(&line, &capacity, fragment)) >= 0) {
+    while ((length = getline(buffer, capacity, fragment)) >= 0) {
+        char *line = *buffer;
         ++line_number;
         if (memchr(line, '\0', (size_t)length)) void_fail("NUL in generated code");
         if (terminator) {
@@ -507,7 +526,6 @@ static void void_write_block(FILE *header, const char *id, FILE *fragment, const
         exit(EXIT_FAILURE);
     }
     fputc('\n', header);
-    free(line);
 }
 
 typedef struct Void_Source {
@@ -735,25 +753,27 @@ static void void_block_path(char path[128], size_t index)
     snprintf(path, 128, "%s/block-%zu.inc", void_stage, index);
 }
 
-static void void_pack_block(const Void_Block *block, size_t index, FILE *code, const char *terminator)
+static void void_pack_block(const Void_Block *block, size_t index, FILE *code,
+    const char *terminator, char **line, size_t *capacity)
 {
     char path[128];
     void_block_path(path, index);
     FILE *packed = fopen(path, "w");
     if (!packed) void_fail("cannot stage generated block");
-    void_write_block(packed, block->name, code, terminator);
-    if (ferror(packed) || fclose(packed) != 0) void_fail("cannot stage generated block");
+    void_write_block(packed, block->name, code, terminator, line, capacity);
+    void_close_output(packed, "cannot stage generated block");
 }
 
 static void void_unpack_batch(const Void_Build *build, const Void_Decl *agent, FILE *output)
 {
-    if (agent->block_count == 1) {
-        void_pack_block(&build->blocks[agent->first_block], agent->first_block, output, NULL);
-        return;
-    }
     char *line = NULL;
     size_t capacity = 0;
     size_t index = agent->first_block;
+    if (agent->block_count == 1) {
+        void_pack_block(&build->blocks[index], index, output, NULL, &line, &capacity);
+        free(line);
+        return;
+    }
     for (size_t number = 1; index != SIZE_MAX; ++number) {
         char marker[64];
         snprintf(marker, sizeof marker, "@@VOID_BLOCK %zu@@", number);
@@ -767,7 +787,7 @@ static void void_unpack_batch(const Void_Build *build, const Void_Decl *agent, F
             marker_length + strspn(line + marker_length, "\r\n") != (size_t)length) {
             void_fail("expected ordered @@VOID_BLOCK marker in Phi batch response");
         }
-        void_pack_block(&build->blocks[index], index, output, "@@VOID_END@@");
+        void_pack_block(&build->blocks[index], index, output, "@@VOID_END@@", &line, &capacity);
         index = build->blocks[index].next;
     }
     ssize_t length;
@@ -784,7 +804,9 @@ static void void_generate_job(const Void_Build *build, size_t job)
     char *prompt = NULL;
     size_t prompt_size = 0;
     FILE *message = open_memstream(&prompt, &prompt_size);
-    const char **attachments = calloc(build->source_count, sizeof *attachments);
+    size_t attachment_limit = build->source_count;
+    if (agent->block_count < attachment_limit) attachment_limit = agent->block_count;
+    const char **attachments = calloc(attachment_limit, sizeof *attachments);
     if (!message || !attachments) void_fail("cannot allocate Phi request");
     size_t attachment_count = 0, previous = SIZE_MAX, number = 0;
     if (agent->block_count > 1) {
@@ -808,7 +830,7 @@ static void void_generate_job(const Void_Build *build, size_t job)
                 ++number, source->path, block->name, block->prompt);
         }
     }
-    if (ferror(message) || fclose(message) != 0) void_fail("cannot build Phi prompt");
+    void_close_output(message, "cannot build Phi prompt");
     char path[128];
     snprintf(path, sizeof path, "%s/job-%zu.out", void_stage, job);
     void_generate(path, agent->name, agent->override, &agent->config, attachments, attachment_count, prompt);
@@ -832,9 +854,7 @@ static bool void_run_jobs(const Void_Build *build, size_t limit)
         pid_t child = 0;
         if (active) {
             int flags = active == limit || next == build->agent_count ? 0 : WNOHANG;
-            do {
-                child = waitpid(-1, &status, flags);
-            } while (child < 0 && errno == EINTR);
+            child = void_wait(-1, &status, flags);
         }
         if (child > 0) {
             size_t job = 0;
@@ -881,8 +901,7 @@ static bool void_run_jobs(const Void_Build *build, size_t limit)
             }
         }
         for (size_t i = 0; i < build->agent_count; ++i) {
-            if (!workers[i]) continue;
-            while (waitpid(workers[i], NULL, 0) < 0 && errno == EINTR) {}
+            if (workers[i]) void_wait(workers[i], NULL, 0);
         }
     }
     free(workers);
@@ -909,7 +928,7 @@ static void void_stage_headers(Void_Build *build)
             fclose(block);
         }
         fputs("#endif\n", header);
-        if (ferror(header) || fclose(header) != 0) void_fail("cannot write generated header");
+        void_close_output(header, "cannot write generated header");
         if (build->source_count == 1) continue;
 
         // Each wrapper is its own translation unit with only that source's generated macros.
@@ -918,7 +937,7 @@ static void void_stage_headers(Void_Build *build)
         const char *header_name = strrchr(source->header, '/') + 1;
         fprintf(wrapper, "#include \"%s\"\n#include \"%s%s\"\n", header_name,
             source->path[0] == '/' ? "" : "../../../", source->path);
-        if (ferror(wrapper) || fclose(wrapper) != 0) void_fail("cannot write staged compiler input");
+        void_close_output(wrapper, "cannot write staged compiler input");
     }
 }
 
