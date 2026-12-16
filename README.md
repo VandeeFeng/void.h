@@ -1,10 +1,10 @@
 # void.h
 
-[void.h](./void.h) uses [Phi](https://github.com/VandeeFeng/phi) to generate C snippets for `AGENT_BLOCK` markers at build time.
+[void.h](./void.h) uses [Phi](https://github.com/VandeeFeng/phi) to generate C snippets for `VOID_BLOCK` markers at build time.
 
 I like writing code by hand, but I’m not very good at it. Void.h is exactly for this situation.
 
-In an AGENT_BLOCK, I can describe the intended code when I don’t know how to implement it. Unlike a regular comment, it produces a runnable compiled artifact.
+In a `VOID_BLOCK`, I can describe the intended code when I don’t know how to implement it. Unlike a regular comment, it produces a runnable compiled artifact.
 
 ```c
 typedef struct Agent {
@@ -15,14 +15,9 @@ typedef struct Agent {
     const char *arg;      // Phi option overrides.
     bool global;         // Allow blocks in other source files to use this Agent.
 } Agent;
-
-typedef struct AgentBlock {
-    const Agent *agent;  // Agent used for this block.
-    const char *prompt;  // Task for this block.
-} AgentBlock;
 ```
 
-`AGENT_BLOCK(block);` marks where the generated statements go. See [main.c](./example/main.c) for a complete example.
+`VOID_BLOCK(name, &agent, "prompt");` defines a block and marks where generated statements or declarations go. See [main.c](./example/main.c) and [sequences.h](./example/sequences.h).
 
 **Agent selection** (first match wins):
 
@@ -58,7 +53,7 @@ cc -o nob nob.c
 ./nob
 ```
 
-`./nob` generates code for `main.c` and `geometric.c` and links them into `.void/build/main`. Review `.void/VOID/main.h` and `.void/VOID/geometric.h` before running:
+`./nob` generates code for `main.c`, `geometric.c`, and `sequences.h`, then compiles and links the two `.c` files into `.void/build/main`. Review the generated files in `.void/VOID/` before running:
 
 ```sh
 ./.void/build/main
@@ -69,24 +64,25 @@ The demo prints Fibonacci, arithmetic, and geometric sequences within 1–100. R
 To generate headers without compiling or linking:
 
 ```sh
-./nob void                 # All project C sources with AGENT_BLOCKs
-./nob void -f geometric.c  # Only this source
-./nob void -d ./src/       # Sources in src and its subdirectories, if present
+./nob void                 # All project .c and .h files with VOID_BLOCKs
+./nob void -f geometric.c  # Only this .c file
+./nob void -f sequences.h  # Only this .h file
+./nob void -d ./src/       # .c and .h files in src and its subdirectories
 ```
 
 Directory paths are relative to the working directory (`example` for the demo); `src`, `src/`, `./src`, and `./src/` are equivalent. Scoped generation can use global Agents defined elsewhere in the project, but only updates headers for the selected sources. Source discovery skips the root `nob.c`, the `.git`, `.phi`, and `.void` directories, and symlinks encountered during traversal.
 
-Logs show commands, diagnostics, and published paths, but hide prompts (`<prompt>`) and generated C. Temporary `.inc` files are removed on exit. Named Agent diagnostics are buffered to detect when to retry without `--agent`.
+Logs show commands, diagnostics, and published paths, but hide prompts (`<prompt>`) and generated C. Staged files are removed on exit. Named Agent diagnostics are buffered to detect when to retry without `--agent`.
 
-Declare the block and its local Agent before `AGENT_BLOCK(block);`. Use one initializer field per line, string literals for text fields, and `&agent_name` for `AgentBlock.agent`. Put each marker on its own line. Use unique source basenames and unique block names within each source. Generate statements, not preprocessor directives.
+Define a local `Agent` before its blocks, with one initializer field per line and string literals for text fields. Start each `VOID_BLOCK` on its own line and pass `&agent_name`. Write the prompt as one string literal, either on the same line or on the next line with the closing `);`. Use unique basenames within each input group and unique block names within each file. Generated snippets cannot contain preprocessor directives.
 
 ## Multiple sources
 
 ```sh
-./nob main.c geometric.c
+./nob main.c geometric.c sequences.h
 ```
 
-The first source names the executable (`.void/build/main`). Agents are local unless `.global = true`; use `static` if reusing a local name across files. The build scans only the listed `.c` files, not headers.
+The first `.c` file names the executable (`.void/build/main`). Nob separates `.c` and `.h` arguments into two groups. The build scans only listed inputs; it does not follow `#include`s. Agents are local unless `.global = true`.
 
 To share an Agent across files, define it once in a listed `.c` file without `static`:
 
@@ -99,9 +95,17 @@ const Agent global_agent = {
 };
 ```
 
-`void.h` declares `extern const Agent global_agent;`, so blocks in any listed source can set `.agent = &global_agent`.
+`void.h` declares `extern const Agent global_agent;`, so blocks in any listed source can pass `&global_agent` as the second argument to `VOID_BLOCK`.
 
 Each Agent gets one job for all its blocks and their distinct source attachments. Nob runs up to four jobs in parallel. Once every job produces valid output, one compiler invocation compiles and links the program. Generation or compiler failures leave the previous headers and executable intact.
+
+## Blocks in headers
+
+Put `VOID_BLOCK` at file scope inside the header's normal include guard. Make any `Agent` defined in the header `static`. Define shared `.global = true` Agents in a `.c` file, not in a header.
+
+For `sequences.h`, include its generated fragment with `#include "sequences.h.inc"` inside the guard, before the markers. After each marker, `#undef VOID_BLOCK_<block-name>` to keep the macro local to the header. Use names that don't collide with identifiers already in scope. The block prompt should request complete declarations (types, prototypes, or `extern` declarations), not function bodies or object definitions.
+
+The build generates the fragment once, even when multiple `.c` files include `sequences.h`. It compiles against the staged fragment and publishes it as `.void/VOID/sequences.h.inc` only after successful compilation and linking. For direct compilation or `./nob build`, use the published fragment via `-I .void/VOID`.
 
 ## Build without Nob
 
@@ -116,13 +120,14 @@ int main(void)
 {
     const char *compiler[] = {"cc", "-std=c11", "-Wall", "-Wextra", "-pedantic", NULL};
     const char *sources[] = {"main.c", "geometric.c", NULL};
-    return void_build_many(sources, compiler, VOID_DEFAULT_JOBS);
+    const char *headers[] = {"sequences.h", NULL};
+    return void_build_many_headers(sources, headers, compiler, VOID_DEFAULT_JOBS);
 }
 ```
 
-Pass null-terminated arrays for the sources and compiler command, and a positive job limit. Each source uses its own staged header; `void_build` uses `-include` for a single source.
+Pass null-terminated arrays and a positive job limit. For generation without compiling, use `void_generate_many_headers(sources, headers, selected_c, selected_h, jobs)`; a `NULL` selection array selects the entire group. For `.c`-only projects, `void_build`, `void_build_many`, and `void_generate_many` still work unchanged.
 
-For direct compilation after generation, include `.void/VOID/<source-basename>.h` (without `.c`) under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./example/main.c).
+Generated fragments use `.void/VOID/<filename>.inc`, preserving the input extension (e.g. `main.c.inc` and `sequences.h.inc`). For direct compilation, include the `.c.inc` fragment under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./example/main.c). If you used the old `.c` output names, regenerate with `./nob void` before running `./nob build`.
 
 ## License
 

@@ -5,11 +5,16 @@
 #define VOID_BUILD
 #include "../void.h"
 
-static bool is_c_source(const char *path)
+static bool is_source(const char *path, const char *suffix)
 {
     size_t length = strlen(path);
-    return length > 2 && strcmp(path + length - 2, ".c") == 0;
+    size_t suffix_length = strlen(suffix);
+    return length > suffix_length && !strcmp(path + length - suffix_length, suffix);
 }
+
+typedef struct Project_Inputs {
+    Nob_File_Paths sources, headers;
+} Project_Inputs;
 
 static bool collect_source(Nob_Walk_Entry entry)
 {
@@ -18,9 +23,10 @@ static bool collect_source(Nob_Walk_Entry entry)
     if (entry.type == NOB_FILE_DIRECTORY && entry.level &&
         (!strcmp(name, ".git") || !strcmp(name, ".phi") || !strcmp(name, VOID_DIR))) {
         *entry.action = NOB_WALK_SKIP;
-    } else if (entry.type == NOB_FILE_REGULAR && is_c_source(name) && strcmp(entry.path, "./nob.c")) {
-        Nob_File_Paths *sources = entry.data;
-        nob_da_append(sources, nob_temp_strdup(entry.path + 2));
+    } else if (entry.type == NOB_FILE_REGULAR && strcmp(entry.path, "./nob.c")) {
+        Project_Inputs *inputs = entry.data;
+        if (is_source(name, ".c")) nob_da_append(&inputs->sources, nob_temp_strdup(entry.path + 2));
+        else if (is_source(name, ".h")) nob_da_append(&inputs->headers, nob_temp_strdup(entry.path + 2));
     }
     return true;
 }
@@ -55,58 +61,74 @@ static int generate_sources(int argc, char **argv)
         }
         Nob_File_Type type = nob_get_file_type(path);
         if (directory && type != NOB_FILE_DIRECTORY) void_fail("-d requires a directory");
-        if (!directory && (type != NOB_FILE_REGULAR || !is_c_source(path))) {
-            void_fail("-f requires a .c file");
+        if (!directory && (type != NOB_FILE_REGULAR ||
+            (!is_source(path, ".c") && !is_source(path, ".h")))) {
+            void_fail("-f requires a .c or .h file");
         }
         const char *relative = path + root_length;
         target = nob_temp_strdup(*relative ? relative + 1 : relative);
         free(path);
     }
 
-    Nob_File_Paths sources = {0};
-    if (!nob_walk_dir(".", collect_source, .data = &sources)) {
-        nob_da_free(sources);
-        return EXIT_FAILURE;
-    }
-    if (sources.count > 1) qsort(sources.items, sources.count, sizeof *sources.items, compare_sources);
-    bool *selected = NULL;
-    if (target && *target) {
-        selected = calloc(sources.count, sizeof *selected);
-        if (sources.count && !selected) void_fail("out of memory");
-        size_t length = strlen(target);
-        bool matched = false;
-        for (size_t i = 0; i < sources.count; ++i) {
-            const char *source = sources.items[i];
-            if (directory) selected[i] = !strncmp(source, target, length) && source[length] == '/';
-            else selected[i] = !strcmp(source, target);
-            if (selected[i]) matched = true;
+    Project_Inputs inputs = {0};
+    enum { SOURCES, HEADERS };
+    struct {
+        Nob_File_Paths *paths;
+        bool *selected;
+    } groups[] = {
+        [SOURCES] = {&inputs.sources, NULL},
+        [HEADERS] = {&inputs.headers, NULL},
+    };
+    int result = EXIT_FAILURE;
+    if (!nob_walk_dir(".", collect_source, .data = &inputs)) goto defer;
+
+    bool scoped = target && *target;
+    size_t length = scoped ? strlen(target) : 0;
+    bool matched = false;
+    for (size_t i = 0; i < NOB_ARRAY_LEN(groups); ++i) {
+        Nob_File_Paths *paths = groups[i].paths;
+        if (paths->count > 1) qsort(paths->items, paths->count, sizeof *paths->items, compare_sources);
+        if (scoped && paths->count) {
+            bool *selected = calloc(paths->count, sizeof *selected);
+            if (!selected) void_fail("out of memory");
+            groups[i].selected = selected;
+            for (size_t j = 0; j < paths->count; ++j) {
+                const char *path = paths->items[j];
+                selected[j] = directory
+                    ? !strncmp(path, target, length) && path[length] == '/'
+                    : !strcmp(path, target);
+                matched |= selected[j];
+            }
         }
-        if (!matched) {
-            nob_log(NOB_ERROR, "No project C sources match %s", argv[3]);
-            free(selected);
-            nob_da_free(sources);
-            return EXIT_FAILURE;
-        }
+        nob_da_append(paths, NULL);
     }
-    nob_da_append(&sources, NULL);
-    int status = void_generate_many(sources.items, selected, VOID_DEFAULT_JOBS);
-    free(selected);
-    nob_da_free(sources);
-    return status;
+    if (scoped && !matched) {
+        nob_log(NOB_ERROR, "No project C or H sources match %s", argv[3]);
+        goto defer;
+    }
+    result = void_generate_many_headers(inputs.sources.items, inputs.headers.items,
+        groups[SOURCES].selected, groups[HEADERS].selected, VOID_DEFAULT_JOBS);
+
+defer:
+    for (size_t i = 0; i < NOB_ARRAY_LEN(groups); ++i) {
+        free(groups[i].selected);
+        nob_da_free(*groups[i].paths);
+    }
+    return result;
 }
 
 static void print_help(void)
 {
-    puts("Usage: ./nob [COMMAND | SOURCE.c ...]\n"
+    puts("Usage: ./nob [COMMAND | SOURCE.c ... [HEADER.h ...]]\n"
          "\n"
          "Commands:\n"
          "  (no arguments)     Generate and compile the default sources. (./nob)\n"
          "  build              Compile using existing headers without calling Phi. (./nob build)\n"
-         "  void               Generate all project headers for AGENT_BLOCKs without compiling. (./nob void)\n"
-         "  void -f FILE.c     Generate only for the specified C file. (./nob void -f geometric.c)\n"
+         "  void               Generate all project headers for VOID_BLOCKs without compiling. (./nob void)\n"
+         "  void -f FILE      Generate only for the specified .c or .h file. (./nob void -f sequences.h)\n"
          "  void -d DIRECTORY  Generate recursively in a relative directory. (./nob void -d ./)\n"
          "  help, -h, --help   Show this help. (./nob help)\n"
-         "  SOURCE.c ...       Generate and compile the listed sources. (./nob main.c geometric.c)\n"
+         "  SOURCE.c ...      Generate listed .c and .h inputs, then compile only .c files.\n"
          "\n"
          "Directory forms src, src/, ./src, and ./src/ are equivalent.");
 }
@@ -135,17 +157,31 @@ int main(int argc, char **argv)
     nob_cc_flags(&compiler);
     nob_cmd_append(&compiler, "-std=c11", "-pedantic");
     const char *demo_sources[] = {"main.c", "geometric.c", NULL};
+    const char *demo_headers[] = {"sequences.h", NULL};
     int status;
     if (compile_only) {
         void_mkdir(VOID_DIR);
         void_mkdir(VOID_OUTPUT);
         for (size_t i = 0; demo_sources[i]; ++i) nob_cmd_append(&compiler, demo_sources[i]);
-        nob_cmd_append(&compiler, "-o", VOID_OUTPUT "/main");
-        status = nob_cmd_run_opt(&compiler, (Nob_Cmd_Opt){0}) ? 0 : 1;
+        nob_cmd_append(&compiler, "-I", VOID_GENERATED, "-o", VOID_OUTPUT "/main");
+        status = nob_cmd_run_opt(&compiler, (Nob_Cmd_Opt){0}) ? EXIT_SUCCESS : EXIT_FAILURE;
     } else {
+        Project_Inputs inputs = {0};
+        for (int i = 1; i < argc; ++i) {
+            if (is_source(argv[i], ".c")) nob_da_append(&inputs.sources, argv[i]);
+            else if (is_source(argv[i], ".h")) nob_da_append(&inputs.headers, argv[i]);
+            else void_fail("expected .c or .h inputs");
+        }
+        if (argc > 1) {
+            nob_da_append(&inputs.sources, NULL);
+            nob_da_append(&inputs.headers, NULL);
+        }
         nob_cmd_append(&compiler, NULL);
-        if (argc == 1) status = void_build_many(demo_sources, compiler.items, VOID_DEFAULT_JOBS);
-        else status = void_build_many((const char *const *)(argv + 1), compiler.items, VOID_DEFAULT_JOBS);
+        const char *const *sources = argc == 1 ? demo_sources : inputs.sources.items;
+        const char *const *headers = argc == 1 ? demo_headers : inputs.headers.items;
+        status = void_build_many_headers(sources, headers, compiler.items, VOID_DEFAULT_JOBS);
+        nob_da_free(inputs.sources);
+        nob_da_free(inputs.headers);
     }
     nob_cmd_free(compiler);
     return status;

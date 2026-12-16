@@ -1,8 +1,8 @@
 #include <stdio.h>
-#include "../void.h"
+#include "sequences.h"
 
 #ifndef VOID_BLOCKS_INCLUDED
-#include ".void/VOID/geometric.h"
+#include ".void/VOID/geometric.c.inc"
 #endif
 
 static const Agent void2 = {
@@ -13,9 +13,6 @@ static const Agent void2 = {
 
 void print_geometric_sequence(int min_value, int max_value)
 {
-    const AgentBlock print_geometric = {
-        .agent = &void2,
-        .prompt = "Print a geometric sequence starting at min_value with a common ratio of 2. Print one term per line while the term is at most max_value. Use the existing bounds.",
-    };
-    AGENT_BLOCK(print_geometric);
+    VOID_BLOCK(print_geometric, &void2,
+        "Print a geometric sequence starting at min_value with a common ratio of 2. Print one term per line while the term is at most max_value. Use the existing bounds.");
 }
