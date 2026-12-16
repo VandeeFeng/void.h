@@ -12,7 +12,7 @@ typedef struct Agent {
     const char *prompt;   // Instructions for a generated Agent.
     const char *agent;    // Name of an existing Phi Agent.
     const char *provider; // If unset, omit --provider and let Phi choose.
-    const char *arg;      // Phi option overrides.
+    Void_Args args;       // Phi options and whether to inherit defaults.
     bool global;         // Allow blocks in other source files to use this Agent.
 } Agent;
 ```
@@ -22,14 +22,24 @@ typedef struct Agent {
 **Agent selection** (first match wins):
 
 ```text
-Agent.arg --agent  >  Agent.prompt (generated Agent)  >  Agent.agent
+Agent.args --agent  >  Agent.prompt (generated Agent)  >  Agent.agent
 ```
 
 When selected, `Agent.prompt` must not be empty. Before invoking Phi, the build writes it to `.phi/agents/void-<agent-variable>/agent.md`, lowercasing the name and replacing underscores with hyphens. Colliding jobs get distinct names via a numeric prefix. Each generation replaces only `agent.md`.
 
 With no selection, generation runs without `--agent`. If a named Agent is not found, the build retries without `--agent`. Other Phi errors fail the build.
 
-**`Agent.arg`** overrides Phi options (e.g. `--temperature 0.2 --max-tokens=2048 --tools read,edit`). Separate options by whitespace and use `--option value` or `--option=value`. No shell quoting or expansion. Unknown or malformed options are silently ignored; the last valid value wins.
+**`Agent.args`** takes `{ "options", mode }` on one line. The mode defaults to `VOID_ARGS_WITH_DEFAULTS` and can be omitted. Omit the entire field to use the defaults unchanged.
+
+```c
+.args = {"--tools bash,read,grep"},
+.args = {"--tools bash,read,grep", VOID_ARGS_NO_DEFAULTS},
+.args = {"", VOID_ARGS_NO_DEFAULTS},
+```
+
+`VOID_ARGS_NO_DEFAULTS` skips `--no-switch`, `--tools bash,read`, `--no-session`, and `--no-context-files` unless explicitly supplied. It does not change agent selection, `.model`, or `.provider`.
+
+Separate options by whitespace and use `--option value` or `--option=value`. No shell quoting or expansion. Unknown or malformed options inside the string are silently ignored; the last valid value wins.
 
 ```text
 --agent  --provider  --model  --models
@@ -39,7 +49,7 @@ With no selection, generation runs without `--agent`. If a named Agent is not fo
 --max-tokens  --temperature  --thinking
 ```
 
-Default tools: `bash`, `read`. The build controls `--print`, the generation prompt, and attachments: one per source file containing blocks for that job. Phi validates that named providers, models, and other resources exist.
+The build controls `--print`, the generation prompt, and attachments: one per source file containing blocks for that job. Phi validates that named providers, models, and other resources exist.
 
 Phi inherits `PHI_CONFIG_DIR` from the environment. If unset, Phi uses its default (`~/.phi`), including the existing model catalog.
 

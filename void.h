@@ -55,12 +55,20 @@
 
 #include <stdbool.h>
 
+typedef struct Void_Args {
+    const char *options;
+    enum {
+        VOID_ARGS_WITH_DEFAULTS = 0,
+        VOID_ARGS_NO_DEFAULTS,
+    } mode;
+} Void_Args;
+
 typedef struct Agent {
     const char *model;    // Phi model name.
     const char *prompt;   // Instructions for a generated Phi Agent.
     const char *agent;    // Name of an existing Phi Agent.
     const char *provider; // Phi provider; NULL lets Phi choose.
-    const char *arg;      // Phi command-line option overrides.
+    Void_Args args;       // Phi options and whether to inherit defaults.
     bool global;         // Allow blocks in other files to use this Agent.
 } Agent;
 
@@ -279,6 +287,42 @@ static char *void_string_field(char *line, const char *field)
     return value;
 }
 
+static void void_args_field(char *line, Void_Args *args)
+{
+    int start = 0;
+    sscanf(line, ".args = %n", &start);
+    if (!start) return;
+    if (args->options) void_fail("duplicate Agent.args initializer");
+    line += start;
+    if (*line++ != '{') void_fail("expected Agent.args = {\"options\", mode}");
+    args->options = void_string_literal(&line);
+    if (!args->options) void_fail("expected an option string for Agent.args");
+
+    line += strspn(line, " \t");
+    if (*line == ',') {
+        ++line;
+        line += strspn(line, " \t");
+        if (*line != '}') {
+            size_t length = strspn(line, VOID_IDENTIFIER);
+            if (length == sizeof "VOID_ARGS_NO_DEFAULTS" - 1 &&
+                !memcmp(line, "VOID_ARGS_NO_DEFAULTS", length)) {
+                args->mode = VOID_ARGS_NO_DEFAULTS;
+            } else if (length != sizeof "VOID_ARGS_WITH_DEFAULTS" - 1 ||
+                memcmp(line, "VOID_ARGS_WITH_DEFAULTS", length)) {
+                void_fail("invalid Agent.args mode");
+            }
+            line += length;
+            line += strspn(line, " \t");
+            if (*line == ',') ++line;
+            line += strspn(line, " \t");
+        }
+    }
+    if (*line++ != '}') void_fail("expected closing brace for Agent.args");
+    line += strspn(line, " \t");
+    if (*line == ',') ++line;
+    if (line[strspn(line, " \t\r\n")]) void_fail("expected one Agent.args initializer per line");
+}
+
 static bool void_run_phi(const char *args[], const char *output, const char *agent)
 {
     if (agent && *agent) {
@@ -410,6 +454,7 @@ static void void_generate(const char *path, const char *agent_name, const char *
     const Agent *agent, const char *const attachments[], size_t attachment_count, const char *prompt)
 {
     enum { AGENT, PROVIDER, MODEL, SWITCH, NO_SWITCH, TOOLS, NO_TOOLS };
+    bool with_defaults = agent->args.mode == VOID_ARGS_WITH_DEFAULTS;
     struct {
         const char *name;
         const char *alias;
@@ -421,11 +466,11 @@ static void void_generate(const char *path, const char *agent_name, const char *
         [PROVIDER] = {"--provider", NULL, VOID_TEXT, agent->provider, agent->provider != NULL},
         [MODEL] = {"--model", NULL, VOID_TEXT, agent->model, true},
         [SWITCH] = {"--switch", NULL, VOID_TEXT, NULL, false},
-        [NO_SWITCH] = {"--no-switch", NULL, VOID_FLAG, NULL, true},
-        [TOOLS] = {"--tools", "-t", VOID_LIST, "bash,read", true},
+        [NO_SWITCH] = {"--no-switch", NULL, VOID_FLAG, NULL, with_defaults},
+        [TOOLS] = {"--tools", "-t", VOID_LIST, "bash,read", with_defaults},
         [NO_TOOLS] = {"--no-tools", NULL, VOID_FLAG, NULL, false},
-        {"--no-session", NULL, VOID_FLAG, NULL, true},
-        {"--no-context-files", "-n", VOID_FLAG, NULL, true},
+        {"--no-session", NULL, VOID_FLAG, NULL, with_defaults},
+        {"--no-context-files", "-n", VOID_FLAG, NULL, with_defaults},
         {"--exclude-tools", NULL, VOID_LIST, NULL, false},
         {"--models", NULL, VOID_TEXT, NULL, false},
         {"--max-tokens", NULL, VOID_COUNT, NULL, false},
@@ -436,8 +481,8 @@ static void void_generate(const char *path, const char *agent_name, const char *
     };
     const size_t option_count = sizeof options / sizeof *options;
     char *extra = NULL;
-    if (agent->arg && *agent->arg) {
-        extra = strdup(agent->arg);
+    if (agent->args.options && *agent->args.options) {
+        extra = strdup(agent->args.options);
         if (!extra) void_fail("out of memory");
     }
     const char *space = " \t\r\n\v\f";
@@ -645,7 +690,7 @@ static bool void_fields(FILE *file, char **line, size_t *capacity, Agent *config
         if (!config->prompt) config->prompt = void_string_field(entry, ".prompt");
         if (!config->agent) config->agent = void_string_field(entry, ".agent");
         if (!config->provider) config->provider = void_string_field(entry, ".provider");
-        if (!config->arg) config->arg = void_string_field(entry, ".arg");
+        void_args_field(entry, &config->args);
     }
     return false;
 }
@@ -1120,7 +1165,7 @@ defer:
         free((char *)agent->prompt);
         free((char *)agent->agent);
         free((char *)agent->provider);
-        free((char *)agent->arg);
+        free((char *)agent->args.options);
     }
     free(build.sources);
     free(build.blocks);
@@ -1164,6 +1209,8 @@ static inline int void_build(const char *source, const char *const compiler[])
 /*
    Revision history:
 
+       0.0.3 (2026-12-16) Replace Agent.arg with Agent.args. Use VOID_ARGS_NO_DEFAULTS to skip
+                          --no-switch, --tools bash,read, --no-session, and --no-context-files.
        0.0.2 (2026-12-16) Replace AgentBlock and AGENT_BLOCK with VOID_BLOCK(name, agent, prompt).
                           Support generated declarations in headers.
        0.0.1 (2026-12-15) Generate C snippets with Phi at build time using AGENT_BLOCK in .c files.
