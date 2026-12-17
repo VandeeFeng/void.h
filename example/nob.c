@@ -163,7 +163,7 @@ int main(int argc, char **argv)
         void_mkdir(VOID_DIR);
         void_mkdir(VOID_OUTPUT);
         for (size_t i = 0; demo_sources[i]; ++i) nob_cmd_append(&compiler, demo_sources[i]);
-        nob_cmd_append(&compiler, "-I", VOID_GENERATED, "-o", VOID_OUTPUT "/main");
+        nob_cmd_append(&compiler, "-iquote", VOID_GENERATED, "-o", VOID_OUTPUT "/main");
         status = nob_cmd_run_opt(&compiler, (Nob_Cmd_Opt){0}) ? EXIT_SUCCESS : EXIT_FAILURE;
     } else {
         Project_Inputs inputs = {0};

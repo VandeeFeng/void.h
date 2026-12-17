@@ -115,7 +115,7 @@ Put `VOID_BLOCK` at file scope inside the header's normal include guard. Make an
 
 For `sequences.h`, include its generated fragment with `#include "sequences.h.inc"` inside the guard, before the markers. After each marker, `#undef VOID_BLOCK_<block-name>` to keep the macro local to the header. Use names that don't collide with identifiers already in scope. The block prompt should request complete declarations (types, prototypes, or `extern` declarations), not function bodies or object definitions.
 
-The build generates the fragment once, even when multiple `.c` files include `sequences.h`. It compiles against the staged fragment and publishes it as `.void/VOID/sequences.h.inc` only after successful compilation and linking. For direct compilation or `./nob build`, use the published fragment via `-I .void/VOID`.
+The build generates the fragment once, even when multiple `.c` files include `sequences.h`. It compiles against the staged fragment and publishes it as `.void/VOID/sequences.h.inc` only after successful compilation and linking. `./nob build` uses the published fragment. For direct compilation, pass `-iquote .void/VOID` from the project root (the `example` directory for this demo).
 
 ## Build without Nob
 
@@ -137,7 +137,7 @@ int main(void)
 
 Pass null-terminated arrays and a positive job limit. For generation without compiling, use `void_generate_many_headers(sources, headers, selected_c, selected_h, jobs)`; a `NULL` selection array selects the entire group. For `.c`-only projects, `void_build`, `void_build_many`, and `void_generate_many` still work unchanged.
 
-Generated fragments use `.void/VOID/<filename>.inc`, preserving the input extension (e.g. `main.c.inc` and `sequences.h.inc`). For direct compilation, include the `.c.inc` fragment under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./example/main.c). If you used the old `.c` output names, regenerate with `./nob void` before running `./nob build`.
+Generated fragments use `.void/VOID/<filename>.inc`, preserving the input extension (e.g. `main.c.inc` and `sequences.h.inc`). Include both `.c.inc` and `.h.inc` by filename, e.g. `#include "main.c.inc"`. Keep generated fragments out of source directories so they do not shadow the selected build output. Keep the `.c.inc` include under `#ifndef VOID_BLOCKS_INCLUDED`, as in [main.c](./example/main.c).
 
 ## License
 

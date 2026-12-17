@@ -11,7 +11,7 @@
    #include "void.h"
 
    #ifndef VOID_BLOCKS_INCLUDED
-   #include ".void/VOID/main.c.inc"
+   #include "main.c.inc"
    #endif
 
    static const Agent agent = {
@@ -1043,13 +1043,15 @@ static bool void_compile_stage(const Void_Build *build, const char *const compil
     while (compiler[compiler_count]) ++compiler_count;
     const char **args = calloc(compiler_count + build->c_count + 9, sizeof *args);
     if (!args) void_fail("out of memory");
-    memcpy(args, compiler, compiler_count * sizeof *args);
-    size_t count = compiler_count;
-    if (build->source_count > build->c_count) {
-        // Search staged fragments before the published -I directory.
-        args[count++] = "-iquote";
-        args[count++] = void_stage;
-    }
+    // Search staging before the caller's quoted include paths.
+    size_t prefix = 1;
+    while (prefix < compiler_count && strncmp(compiler[prefix], "-iquote", 7)) ++prefix;
+    memcpy(args, compiler, prefix * sizeof *args);
+    size_t count = prefix;
+    args[count++] = "-iquote";
+    args[count++] = void_stage;
+    memcpy(args + count, compiler + prefix, (compiler_count - prefix) * sizeof *args);
+    count += compiler_count - prefix;
     if (build->c_count == 1) {
         args[count++] = "-include";
         args[count++] = build->sources[0].header;
@@ -1209,6 +1211,8 @@ static inline int void_build(const char *source, const char *const compiler[])
 /*
    Revision history:
 
+       0.0.4 (2026-12-17) Include generated fragments by filename in both .c and .h files.
+                          Use -iquote to select staged or published fragments.
        0.0.3 (2026-12-16) Replace Agent.arg with Agent.args. Use VOID_ARGS_NO_DEFAULTS to skip
                           --no-switch, --tools bash,read, --no-session, and --no-context-files.
        0.0.2 (2026-12-16) Replace AgentBlock and AGENT_BLOCK with VOID_BLOCK(name, agent, prompt).

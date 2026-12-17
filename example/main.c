@@ -3,7 +3,7 @@
 /* #include "../void.h" */ // Already included by sequences.h.
 
 #ifndef VOID_BLOCKS_INCLUDED
-#include ".void/VOID/main.c.inc"
+#include "main.c.inc"
 #endif
 
 const Agent void1 = {

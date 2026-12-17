@@ -2,7 +2,7 @@
 #include "sequences.h"
 
 #ifndef VOID_BLOCKS_INCLUDED
-#include ".void/VOID/geometric.c.inc"
+#include "geometric.c.inc"
 #endif
 
 static const Agent void2 = {
